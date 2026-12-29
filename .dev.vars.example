@@ -17,7 +17,8 @@ MOBILE_API_KEY="your_mobile_api_key_here"
 
 # Claude connector: the exact public URL people paste into Claude, including /mcp.
 # Clerk access tokens are only accepted when their audience equals this URL.
-MCP_RESOURCE_URL="https://your-eato-host.example/mcp"
+# Production has it in wrangler.jsonc. Set it here only to test the connector locally.
+# MCP_RESOURCE_URL="https://your-tunnel.example/mcp"
 
 # FatSecret Platform API (food database): https://platform.fatsecret.com/
 # Workers have no fixed IP address, so allow 0.0.0.0/0 in FatSecret's IP restrictions.

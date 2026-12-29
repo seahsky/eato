@@ -9,11 +9,15 @@
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": true },
+  // Must equal the address people paste into Claude: Clerk puts it in the tokens.
+  "vars": { "MCP_RESOURCE_URL": "https://eato.seahsky97.workers.dev/mcp" },
+  // Without this, a deploy deletes plain-text variables set in the dashboard.
+  "keep_vars": true,
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "eato",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "ed665851-2eb0-43ce-9dbe-f65d5f082a56",
       "migrations_dir": "migrations"
     }
   ],
