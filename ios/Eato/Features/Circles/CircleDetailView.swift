@@ -308,20 +308,9 @@ struct CircleDetailView: View {
         let filled = m.entries.filter { $0.foodEntryId != nil }.count
         let total = m.entries.count
         return HStack(spacing: 12) {
-            if let url = m.gridImageUrl, let u = URL(string: url) {
-                AsyncImage(url: u) { phase in
-                    switch phase {
-                    case .success(let img): img.resizable().scaledToFill()
-                    default: placeholderTile
-                    }
-                }
+            photoTile(m)
                 .frame(width: 64, height: 64)
                 .clipShape(.rect(cornerRadius: 12))
-            } else {
-                placeholderTile
-                    .frame(width: 64, height: 64)
-                    .clipShape(.rect(cornerRadius: 12))
-            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(m.label)
                     .font(.system(size: 14, weight: .heavy, design: .rounded))
@@ -343,6 +332,30 @@ struct CircleDetailView: View {
         .padding(12)
         .background(EatoColor.surface, in: .rect(cornerRadius: 16))
         .softShadow(elevation: 2)
+    }
+
+    /// Up to four of the moment's photos, in columns of two.
+    @ViewBuilder
+    private func photoTile(_ m: MealMomentDTO) -> some View {
+        let photos = m.entries.compactMap(\.photoUrl).compactMap(URL.init(string:)).prefix(4)
+        if photos.isEmpty {
+            placeholderTile
+        } else {
+            let columns = [Array(photos.prefix(2)), Array(photos.dropFirst(2))].filter { !$0.isEmpty }
+            HStack(spacing: 1) {
+                ForEach(columns, id: \.self) { column in
+                    VStack(spacing: 1) {
+                        ForEach(column, id: \.self) { url in
+                            EatoColor.surfaceWarm
+                                .overlay {
+                                    AsyncImage(url: url) { $0.resizable().scaledToFill() } placeholder: { EmptyView() }
+                                }
+                                .clipped()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var placeholderTile: some View {

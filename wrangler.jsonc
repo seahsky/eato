@@ -5,6 +5,7 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "minify": true,
+  "alias": { "co-body": "./src/co-body-stub.ts" },
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": true },

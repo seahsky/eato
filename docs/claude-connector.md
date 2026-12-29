@@ -5,10 +5,9 @@ People add it to Claude as a custom connector, sign in with their Eato account, 
 
 ## Server setup (once)
 
-1. Set `MCP_RESOURCE_URL` on the backend to the public address, for example `https://your-host/mcp`. It must use HTTPS on port 443.
+1. Set `MCP_RESOURCE_URL` in the Worker's secrets to the public address, for example `https://your-host/mcp`. It must use HTTPS on port 443.
 2. In the Clerk dashboard, open **Agents > MCP servers**, choose **Add MCP server**, and enter the same address. This makes Clerk put the address in the token's `aud` claim, which Eato checks.
 3. In the same place, turn on **Allow public clients to connect**, so that Claude can register itself.
-4. Run `npm run prisma:push` to create the shopping list collections and indexes.
 
 ## Connect Claude
 

@@ -22,7 +22,8 @@ function hasApiKey(req: Request): boolean {
 
 function handleRest(req: Request) {
   // The app sends no content type when it has no body, and trpc-to-openapi refuses that.
-  if (!req.body && !req.headers.has("content-type")) {
+  // (req.body can't tell: Cloudflare gives a POST without a body an empty stream.)
+  if (!req.headers.has("content-type")) {
     req = new Request(req, { headers: [...req.headers, ["content-type", "application/json"]] });
   }
   return createOpenApiFetchHandler({
