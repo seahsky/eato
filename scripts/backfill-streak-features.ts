@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
@@ -7,7 +7,7 @@ async function main() {
 
   // Use raw MongoDB query to find users missing any gamification field.
   // This avoids prisma.user.findMany() which throws on null non-nullable fields.
-  const db = (prisma as any).$runCommandRaw.bind(prisma);
+  const db = prisma.$runCommandRaw.bind(prisma);
 
   // Find users missing any gamification field
   const findResult = (await db({
@@ -65,7 +65,7 @@ async function main() {
   // Define default values for each field.
   // We use individual update pipelines per field so we only set fields that are
   // actually missing/null, preserving any existing values.
-  const fieldDefaults: Array<{ field: string; value: unknown }> = [
+  const fieldDefaults: Array<{ field: string; value: Prisma.InputJsonValue }> = [
     { field: "lastRestDayReset", value: { $date: now.toISOString() } },
     { field: "lastShieldReset", value: { $date: now.toISOString() } },
     { field: "restDaysRemaining", value: 6 },

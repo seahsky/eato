@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { createHash } from "crypto";
-import type { FoodProduct, FoodSearchResult } from "@/types/food";
+import type { FoodProduct } from "@/types/food";
 import type { FoodProductCache } from "@prisma/client";
 
 // Minimum local results before falling back to API

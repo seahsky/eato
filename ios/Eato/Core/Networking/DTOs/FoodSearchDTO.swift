@@ -7,7 +7,7 @@ enum FoodDataSource: String, Codable, Sendable {
     case usda = "USDA"
 }
 
-// Matches the food-search service shape the web client already consumes.
+// Matches `FoodProduct` in src/types/food.ts, returned by the food-search service.
 // Field set is permissive — unknown keys are dropped by Codable defaults.
 struct FoodProductDTO: Decodable, Sendable, Identifiable, Equatable {
     let id: String

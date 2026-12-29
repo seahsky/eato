@@ -1,14 +1,13 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure } from "../trpc";
-import { startOfDay, endOfDay, subDays, startOfWeek, endOfWeek, format } from "date-fns";
+import { startOfDay, endOfDay, subDays, format } from "date-fns";
 import {
   getFlameSize,
   getNextMilestone,
   getMilestoneProgress,
   isStreakAtRisk,
   shouldResetRestDays,
-  isRestDay,
   getWeeklyProgress,
   getNextWeeklyMilestone,
   MAX_REST_DAYS_PER_MONTH,
@@ -19,7 +18,6 @@ import {
   type WeekStartDay,
   type WeeklyBudgetStatus,
 } from "@/lib/weekly-budget";
-import { getEnergyBalance } from "@/lib/energy-balance";
 import { typedAnyOutput } from "@/lib/openapi-helpers";
 
 // Output schemas for OpenAPI

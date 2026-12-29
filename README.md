@@ -1,14 +1,17 @@
 # Eato
 
-A mobile-first calorie tracking app for couples to reach their health goals together.
+A calorie tracking app for couples to reach their health goals together.
+The app in `ios/` is the only client.
+The rest of the repo is the backend it talks to.
 
 ## Project Structure
 
 ```
 eato/
-├── src/                       # Next.js app (tRPC API + frontend)
+├── ios/                       # The app (SwiftUI, iOS 17+)
+├── src/                       # Backend API (Next.js, no user-facing pages)
 ├── prisma/                    # Database schema
-├── Dockerfile                 # Production build
+├── Dockerfile                 # Backend production build
 └── docs/                      # Documentation
 ```
 
@@ -19,17 +22,22 @@ eato/
 - **BMR Calculator**: Calculate Basal Metabolic Rate using the Mifflin-St Jeor equation
 - **Friends**: Add friends by 6-character code, see their meals in a read-only feed
 - **Gamification**: Streaks, achievements (consistency, logging, goals, social), and rest days
-- **Push Notifications**: Meal reminders and friend activity alerts
+- **Push Notifications**: Friend nudges, circle meal moments, and badge alerts
 - **Daily & Weekly Stats**: Visualize progress with charts and summaries
 
 ## Tech Stack
 
-### Next.js App
-- Next.js 16 (App Router) — serves both frontend and API
-- tRPC + trpc-openapi (REST API)
+### App
+- SwiftUI, iOS 17+
+- Clerk iOS SDK
+- Setup and build steps: [ios/README.md](ios/README.md)
+
+### Backend
+- Next.js 16 route handlers
+- tRPC + trpc-to-openapi (REST API)
 - Prisma + MongoDB
 - Clerk Authentication
-- Web Push + Expo Push Notifications
+- Apple Push Notification service (APNs)
 
 ## Getting Started
 
@@ -39,9 +47,9 @@ eato/
 - MongoDB database (MongoDB Atlas recommended)
 - Clerk account (authentication)
 - FatSecret API credentials (food database)
-- Firebase project (push notifications)
+- Apple Developer account and APNs key (push notifications, optional)
 
-### Setup
+### Backend setup
 
 1. **Install dependencies:**
    ```bash
@@ -66,7 +74,12 @@ eato/
    npm run dev
    ```
 
-5. Open [http://localhost:3000](http://localhost:3000)
+5. Check that the API answers:
+   ```bash
+   curl http://localhost:3000/api/rest/health
+   ```
+
+Then follow [ios/README.md](ios/README.md) to run the app against it.
 
 ## API Documentation
 
@@ -76,6 +89,9 @@ The backend exposes both tRPC and REST endpoints:
 - **REST (OpenAPI)**: `/api/rest/[path]`
 - **OpenAPI Spec**: `/api/openapi.json`
 - **Health Check**: `/api/rest/health`
+
+Every tRPC, REST and OpenAPI request needs an `x-api-key` header that matches `MOBILE_API_KEY`.
+The health check does not.
 
 ## Environment Variables
 
@@ -97,13 +113,11 @@ FATSECRET_CLIENT_SECRET="your_client_secret"
 # Google Cloud Translation (optional)
 GOOGLE_TRANSLATE_API_KEY="your_api_key"
 
-# Web Push (VAPID keys - generate with: npx web-push generate-vapid-keys)
-NEXT_PUBLIC_VAPID_PUBLIC_KEY="your_public_key"
-VAPID_PRIVATE_KEY="your_private_key"
-
-# Expo Push (optional)
-EXPO_ACCESS_TOKEN="your_access_token"
+# Shared key the app sends as x-api-key (required)
+MOBILE_API_KEY="your_mobile_api_key"
 ```
+
+See [.env.example](.env.example) for the full list, including OpenAI, R2 and APNs.
 
 ## Development Commands
 
@@ -122,7 +136,7 @@ npx prisma db push   # Push schema changes to database
 
 ### Docker Deployment
 
-The Dockerfile builds and serves the Next.js application directly on port 8080.
+The Dockerfile builds the backend and serves it on port 8080.
 
 #### Build the Docker Image
 
@@ -142,8 +156,7 @@ docker run -d \
   -e FATSECRET_CLIENT_ID="..." \
   -e FATSECRET_CLIENT_SECRET="..." \
   -e GOOGLE_TRANSLATE_API_KEY="..." \
-  -e NEXT_PUBLIC_VAPID_PUBLIC_KEY="..." \
-  -e VAPID_PRIVATE_KEY="..." \
+  -e MOBILE_API_KEY="..." \
   --name eato \
   eato:latest
 ```
@@ -169,8 +182,7 @@ services:
       - FATSECRET_CLIENT_ID=${FATSECRET_CLIENT_ID}
       - FATSECRET_CLIENT_SECRET=${FATSECRET_CLIENT_SECRET}
       - GOOGLE_TRANSLATE_API_KEY=${GOOGLE_TRANSLATE_API_KEY}
-      - NEXT_PUBLIC_VAPID_PUBLIC_KEY=${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
-      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY}
+      - MOBILE_API_KEY=${MOBILE_API_KEY}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/api/rest/health"]
@@ -219,7 +231,7 @@ Response:
 ├─────────────────────────────────────────────────────────┤
 │                    Next.js (Port 8080)                    │
 │  ┌─────────────────────────────────────────────────────┐ │
-│  │  Frontend  │  tRPC API  │  REST API  │  Webhooks    │ │
+│  │        tRPC API  │  REST API  │  Webhooks           │ │
 │  └─────────────────────────────────────────────────────┘ │
 ├─────────────────────────────────────────────────────────┤
 │                    Prisma ORM                             │
