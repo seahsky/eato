@@ -48,35 +48,22 @@ struct RecipesListView: View {
                 action: ("Retry", { Task { await vm.load() } })
             )
         case .loaded, .loading:
-            if let list = vm.list, list.userRecipes.isEmpty && list.partnerRecipes.isEmpty {
+            if let list = vm.list, list.userRecipes.isEmpty {
                 EmptyState(
                     systemImage: "fork.knife.circle",
                     title: "No recipes yet",
-                    message: "Tap + to save your first one."
+                    message: "Tap + to save one, or ask Claude to send you one."
                 )
             } else if let list = vm.list {
                 List {
-                    if !list.userRecipes.isEmpty {
-                        Section("Mine") {
-                            ForEach(list.userRecipes) { recipe in
-                                NavigationLink(value: recipe) {
-                                    RecipeRow(recipe: recipe)
-                                }
-                            }
-                            .onDelete { indexSet in
-                                for i in indexSet {
-                                    Task { await vm.delete(list.userRecipes[i]) }
-                                }
-                            }
+                    ForEach(list.userRecipes) { recipe in
+                        NavigationLink(value: recipe) {
+                            RecipeRow(recipe: recipe)
                         }
                     }
-                    if !list.partnerRecipes.isEmpty {
-                        Section("Partner's") {
-                            ForEach(list.partnerRecipes) { recipe in
-                                NavigationLink(value: recipe) {
-                                    RecipeRow(recipe: recipe)
-                                }
-                            }
+                    .onDelete { indexSet in
+                        for i in indexSet {
+                            Task { await vm.delete(list.userRecipes[i]) }
                         }
                     }
                 }

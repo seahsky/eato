@@ -40,11 +40,11 @@ struct RecipeDTO: Decodable, Sendable, Identifiable, Equatable {
     let createdAt: Date
     let updatedAt: Date
     let ingredients: [RecipeIngredientDTO]
+    let instructions: [String]
 }
 
 struct RecipesListDTO: Decodable, Sendable {
     let userRecipes: [RecipeDTO]
-    let partnerRecipes: [RecipeDTO]
 }
 
 struct CreateRecipeRequest: Encodable, Sendable {

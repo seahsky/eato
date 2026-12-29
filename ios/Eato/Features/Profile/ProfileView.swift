@@ -78,6 +78,10 @@ struct ProfileView: View {
                 activityCard(vm: vm)
                     .padding(.horizontal, 20)
 
+                sectionTitle("Claude")
+                claudeCard
+                    .padding(.horizontal, 20)
+
                 sectionTitle("Gentle nudges")
                 notificationsCard(vm: vm)
                     .padding(.horizontal, 20)
@@ -267,6 +271,51 @@ struct ProfileView: View {
                 lineWidth: filled ? 6.5 : 2
             )
             .frame(width: 22, height: 22)
+    }
+
+    // MARK: - Claude card
+
+    private var claudeCard: some View {
+        Card(padding: 0) {
+            VStack(spacing: 0) {
+                NavigationLink {
+                    ShoppingListsView()
+                } label: {
+                    linkRow(title: "Shopping lists", subtitle: "Lists Claude sent you", icon: "cart")
+                }
+                divider
+                NavigationLink {
+                    ConnectClaudeView()
+                } label: {
+                    linkRow(title: "Connect Claude", subtitle: "Let Claude send recipes and lists", icon: "link")
+                }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func linkRow(title: String, subtitle: String, icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(EatoColor.terracotta)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                    .foregroundStyle(EatoColor.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(EatoColor.textTertiary)
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(EatoColor.textTertiary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .contentShape(.rect)
     }
 
     // MARK: - Notifications card

@@ -3,7 +3,10 @@ import { prisma } from "@/lib/prisma";
 
 export async function createContext() {
   const { userId } = await auth();
+  return createContextForClerkUser(userId);
+}
 
+export async function createContextForClerkUser(userId: string | null) {
   // Get database user by clerkId
   let dbUser = null;
   if (userId) {
@@ -19,4 +22,4 @@ export async function createContext() {
   };
 }
 
-export type Context = Awaited<ReturnType<typeof createContext>>;
+export type Context = Awaited<ReturnType<typeof createContextForClerkUser>>;

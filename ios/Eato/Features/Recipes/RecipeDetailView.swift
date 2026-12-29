@@ -27,6 +27,18 @@ struct RecipeDetailView: View {
                     }
                 }
             }
+            if !recipe.instructions.isEmpty {
+                Section("Method") {
+                    ForEach(Array(recipe.instructions.enumerated()), id: \.offset) { index, step in
+                        HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+                            Text("\(index + 1).")
+                                .foregroundStyle(EatoColor.textSecondary)
+                                .monospacedDigit()
+                            Text(step)
+                        }
+                    }
+                }
+            }
             Section("Log a portion") {
                 HStack {
                     Text("Amount")
@@ -59,8 +71,8 @@ struct RecipeDetailView: View {
     }
 
     private func quantityLabel(_ ing: RecipeIngredientDTO) -> String {
-        let q = Int(ing.quantity)
-        return "\(q)\(ing.unit.rawValue)"
+        let quantity = ing.quantity.formatted(.number.precision(.fractionLength(0...2)))
+        return "\(quantity) \(ing.unit.rawValue)"
     }
 
     private func log() async {
