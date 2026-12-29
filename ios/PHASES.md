@@ -74,7 +74,7 @@ Top-level plan: 7-phase redesign to retro.app-style chronological diary, drop Pe
    `xcodebuild -resolvePackageDependencies` fails with a
    `DVTDownloads` / `IDESimulatorFoundation` symbol lookup error.
    Running `sudo xcodebuild -runFirstLaunch` fixes it. The CI workflow
-   (`.github/workflows/ios.yml`) pins `macos-15` + `Xcode_16.app` which
+   (`.github/workflows/ios.yml`) pins `macos-15` + `Xcode_16.4.app` which
    does not hit this.
 
 ## What's verified vs. what isn't
