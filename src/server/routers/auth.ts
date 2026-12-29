@@ -1,4 +1,6 @@
+import { eq } from "drizzle-orm";
 import { z } from "zod";
+import { profiles } from "@/db/schema";
 import { router, protectedProcedure } from "../trpc";
 
 const userOutputSchema = z.object({
@@ -27,11 +29,9 @@ export const authRouter = router({
     .input(z.void())
     .output(userOutputSchema)
     .query(async ({ ctx }) => {
-      const user = await ctx.prisma.user.findUnique({
-        where: { id: ctx.user.id },
-        include: { profile: true },
+      const profile = await ctx.db.query.profiles.findFirst({
+        where: eq(profiles.userId, ctx.user.id),
       });
-
-      return user;
+      return { ...ctx.user, profile: profile ?? null };
     }),
 });

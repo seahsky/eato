@@ -1,5 +1,9 @@
-import { z } from "zod";
 import { TRPCError } from "@trpc/server";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { z } from "zod";
+import { db, insertMany, runBatch } from "@/db";
+import { newId } from "@/db/id";
+import { shoppingListItems, shoppingLists } from "@/db/schema";
 import { router, protectedProcedure } from "../trpc";
 
 const MAX_ITEMS_PER_LIST = 200;
@@ -27,12 +31,31 @@ const shoppingListSchema = z.object({
   items: z.array(shoppingItemSchema),
 });
 
-const withItems = { items: { orderBy: { sortOrder: "asc" as const } } };
 
 const listNotFound = () =>
   new TRPCError({ code: "NOT_FOUND", message: "Shopping list not found" });
 const itemNotFound = () =>
   new TRPCError({ code: "NOT_FOUND", message: "Shopping list item not found" });
+
+const withItems = { items: { orderBy: asc(shoppingListItems.sortOrder) } };
+
+async function findOwnList(userId: string, id: string) {
+  const list = await db.query.shoppingLists.findFirst({
+    where: and(eq(shoppingLists.id, id), eq(shoppingLists.userId, userId)),
+    with: withItems,
+  });
+  if (!list) throw listNotFound();
+  return list;
+}
+
+const isOwnItem = (userId: string, itemId: string) =>
+  and(
+    eq(shoppingListItems.id, itemId),
+    inArray(
+      shoppingListItems.listId,
+      db.select({ id: shoppingLists.id }).from(shoppingLists).where(eq(shoppingLists.userId, userId))
+    )
+  );
 
 export const shoppingListRouter = router({
   list: protectedProcedure
@@ -40,10 +63,10 @@ export const shoppingListRouter = router({
     .input(z.void())
     .output(z.array(shoppingListSchema))
     .query(({ ctx }) =>
-      ctx.prisma.shoppingList.findMany({
-        where: { userId: ctx.user.id },
-        include: withItems,
-        orderBy: { createdAt: "desc" },
+      ctx.db.query.shoppingLists.findMany({
+        where: eq(shoppingLists.userId, ctx.user.id),
+        with: withItems,
+        orderBy: desc(shoppingLists.createdAt),
       })
     ),
 
@@ -56,18 +79,19 @@ export const shoppingListRouter = router({
       })
     )
     .output(shoppingListSchema)
-    .mutation(({ ctx, input }) =>
-      ctx.prisma.shoppingList.create({
-        data: {
-          userId: ctx.user.id,
-          name: input.name,
-          items: {
-            create: input.items.map((item, sortOrder) => ({ ...item, sortOrder })),
-          },
-        },
-        include: withItems,
-      })
-    ),
+    .mutation(async ({ ctx, input }) => {
+      const listId = newId();
+      await runBatch([
+        ctx.db
+          .insert(shoppingLists)
+          .values({ id: listId, userId: ctx.user.id, name: input.name }),
+        ...insertMany(
+          shoppingListItems,
+          input.items.map((item, sortOrder) => ({ ...item, listId, sortOrder }))
+        ),
+      ]);
+      return findOwnList(ctx.user.id, listId);
+    }),
 
   addItems: protectedProcedure
     .meta({ openapi: { method: "POST", path: "/shopping-lists/{listId}/items" } })
@@ -79,11 +103,7 @@ export const shoppingListRouter = router({
     )
     .output(shoppingListSchema)
     .mutation(async ({ ctx, input }) => {
-      const list = await ctx.prisma.shoppingList.findFirst({
-        where: { id: input.listId, userId: ctx.user.id },
-        include: withItems,
-      });
-      if (!list) throw listNotFound();
+      const list = await findOwnList(ctx.user.id, input.listId);
       if (list.items.length + input.items.length > MAX_ITEMS_PER_LIST) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -92,20 +112,21 @@ export const shoppingListRouter = router({
       }
 
       const firstSortOrder = (list.items.at(-1)?.sortOrder ?? -1) + 1;
-      return ctx.prisma.shoppingList.update({
-        where: { id: list.id },
-        data: {
-          // A nested create alone does not touch the parent's @updatedAt.
-          updatedAt: new Date(),
-          items: {
-            create: input.items.map((item, index) => ({
-              ...item,
-              sortOrder: firstSortOrder + index,
-            })),
-          },
-        },
-        include: withItems,
-      });
+      await runBatch([
+        ctx.db
+          .update(shoppingLists)
+          .set({ updatedAt: new Date() })
+          .where(eq(shoppingLists.id, list.id)),
+        ...insertMany(
+          shoppingListItems,
+          input.items.map((item, index) => ({
+            ...item,
+            listId: list.id,
+            sortOrder: firstSortOrder + index,
+          }))
+        ),
+      ]);
+      return findOwnList(ctx.user.id, list.id);
     }),
 
   setItemChecked: protectedProcedure
@@ -113,11 +134,11 @@ export const shoppingListRouter = router({
     .input(z.object({ itemId: objectId, checked: z.boolean() }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { count } = await ctx.prisma.shoppingListItem.updateMany({
-        where: { id: input.itemId, list: { userId: ctx.user.id } },
-        data: { checked: input.checked },
-      });
-      if (count === 0) throw itemNotFound();
+      const { meta } = await ctx.db
+        .update(shoppingListItems)
+        .set({ checked: input.checked })
+        .where(isOwnItem(ctx.user.id, input.itemId));
+      if (meta.changes === 0) throw itemNotFound();
       return { success: true };
     }),
 
@@ -126,10 +147,10 @@ export const shoppingListRouter = router({
     .input(z.object({ itemId: objectId }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { count } = await ctx.prisma.shoppingListItem.deleteMany({
-        where: { id: input.itemId, list: { userId: ctx.user.id } },
-      });
-      if (count === 0) throw itemNotFound();
+      const { meta } = await ctx.db
+        .delete(shoppingListItems)
+        .where(isOwnItem(ctx.user.id, input.itemId));
+      if (meta.changes === 0) throw itemNotFound();
       return { success: true };
     }),
 
@@ -138,10 +159,10 @@ export const shoppingListRouter = router({
     .input(z.object({ listId: objectId }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { count } = await ctx.prisma.shoppingList.deleteMany({
-        where: { id: input.listId, userId: ctx.user.id },
-      });
-      if (count === 0) throw listNotFound();
+      const { meta } = await ctx.db
+        .delete(shoppingLists)
+        .where(and(eq(shoppingLists.id, input.listId), eq(shoppingLists.userId, ctx.user.id)));
+      if (meta.changes === 0) throw listNotFound();
       return { success: true };
     }),
 });

@@ -60,3 +60,11 @@ next-env.d.ts
 
 # Design handoff source (raw .jsx + .html exported from Claude Design)
 ios/design-handoff/
+
+# wrangler
+.wrangler/
+.dev.vars
+worker-configuration.d.ts
+
+# Output of npm run import:mongo
+import.sql

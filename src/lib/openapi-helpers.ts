@@ -9,3 +9,5 @@ import { z, type ZodType } from "zod";
 export function typedAnyOutput<T>(): ZodType<T> {
   return z.any() as unknown as ZodType<T>;
 }
+
+export const isoDateSchema = z.iso.date("Date must be in YYYY-MM-DD format");

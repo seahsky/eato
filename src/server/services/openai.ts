@@ -1,14 +1,4 @@
-import OpenAI from "openai";
 import { z } from "zod";
-
-let client: OpenAI | null = null;
-
-function getClient(): OpenAI {
-  if (!client) {
-    client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  }
-  return client;
-}
 
 const foodItemSchema = z.object({
   name: z.string(),
@@ -25,7 +15,13 @@ export async function analyzeFoodImage(
   imageBase64: string
 ): Promise<AnalyzedFoodItem[]> {
   try {
-    const response = await getClient().chat.completions.create({
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
       model: "gpt-5-nano",
       response_format: { type: "json_object" },
       max_completion_tokens: 16384,
@@ -56,9 +52,16 @@ Rules:
           ],
         },
       ],
+      }),
     });
+    if (!response.ok) {
+      throw new Error(`OpenAI API error ${response.status}: ${await response.text()}`);
+    }
 
-    const choice = response.choices[0];
+    const completion = (await response.json()) as {
+      choices: { finish_reason?: string; message?: { content?: string | null } }[];
+    };
+    const choice = completion.choices[0];
     if (choice?.finish_reason === "length") {
       console.warn(
         "OpenAI food analysis hit token cap (finish_reason=length); returning empty result"

@@ -1,29 +1,34 @@
-import { z } from "zod";
-import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
-import { sendNotificationToUser } from "@/lib/notifications/sender";
+import { and, desc, eq, isNotNull } from "drizzle-orm";
+import { z } from "zod";
+import { db, runBatch } from "@/db";
 import {
-  createFoodEntry,
-  inferMealTypeFromLabel,
-} from "../services/foodLogger";
+  achievements,
+  circleMembers,
+  circles,
+  FOOD_DATA_SOURCES,
+  mealMomentEntries,
+  mealMomentReactions,
+  mealMoments,
+} from "@/db/schema";
+import { inBackground } from "@/lib/background";
+import { sendNotification } from "@/lib/notifications/sender";
+import { notifyBadgesUnlocked } from "@/lib/notifications/triggers";
+import { isoDateSchema } from "@/lib/openapi-helpers";
+import { afterCursor, cursorSchema, toPage } from "../pagination";
+import { isMember, momentsOnLocalDate, toFeedItem, withEntries } from "../services/circles";
+import { inferMealTypeFromLabel, logFoodEntries, unlockBadges } from "../services/foodLogger";
+import { isOwnPhotoUrl } from "../services/r2";
+import { router, protectedProcedure } from "../trpc";
 
 // Allowed reaction emojis. Keeping this server-side avoids storing arbitrary
 // strings while still letting us extend the palette later.
 const REACTION_EMOJIS = ["❤️", "🔥", "😋", "👏", "🥲", "😂"] as const;
 
-// Trailing slash prevents subdomain-bypass attacks (same pattern as food.ts).
-const R2_PUBLIC_URL_PREFIX = process.env.R2_PUBLIC_URL
-  ? process.env.R2_PUBLIC_URL.replace(/\/+$/, "") + "/"
-  : null;
-
 const photoUrlSchema = z
   .string()
   .max(2048)
-  .refine(
-    (url) =>
-      !url || (R2_PUBLIC_URL_PREFIX !== null && url.startsWith(R2_PUBLIC_URL_PREFIX)),
-    "photoUrl must be an R2 public URL"
-  );
+  .refine((url) => !url || isOwnPhotoUrl(url), "photoUrl must be an R2 public URL");
 
 // Submitted nutrition payload — identical shape to food.log's body. The
 // client computes this via food.analyzePhoto and confirms with the user
@@ -44,42 +49,36 @@ const momentEntryDataSchema = z.object({
   mood: z.string().max(10).optional(),
   note: z.string().max(500).optional(),
   isManualEntry: z.boolean().default(false),
-  dataSource: z
-    .enum(["FATSECRET", "MANUAL", "OPEN_FOOD_FACTS", "USDA"])
-    .default("MANUAL"),
+  dataSource: z.enum(FOOD_DATA_SOURCES).default("MANUAL"),
   fatSecretId: z.string().optional(),
 });
 
-// Verify the moment exists and the caller is a member of its circle.
-async function requireMomentMembership(
-  prisma: import("@prisma/client").PrismaClient,
-  momentId: string,
-  userId: string
-) {
-  const moment = await prisma.mealMoment.findUnique({
-    where: { id: momentId },
-    include: {
+async function requireMomentMembership(momentId: string, userId: string) {
+  const moment = await db.query.mealMoments.findFirst({
+    where: eq(mealMoments.id, momentId),
+    with: {
       circle: {
-        select: {
-          id: true,
-          name: true,
-          emoji: true,
-          showEmptySlots: true,
-          members: {
-            select: { userId: true, user: { select: { id: true, name: true } } },
-          },
-        },
+        columns: { id: true, name: true, emoji: true },
+        with: { members: { columns: { userId: true } } },
       },
     },
   });
-  if (!moment) {
-    throw new TRPCError({ code: "NOT_FOUND", message: "Moment not found" });
-  }
-  const isMember = moment.circle.members.some((m) => m.userId === userId);
-  if (!isMember) {
+  if (!moment) throw new TRPCError({ code: "NOT_FOUND", message: "Moment not found" });
+  if (!moment.circle.members.some((member) => member.userId === userId)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Not a member of this circle" });
   }
   return moment;
+}
+
+/** The circle, or NOT_FOUND for people who are not in it. */
+async function requireCircle(circleId: string, userId: string) {
+  const [match] = await db
+    .select({ circle: circles })
+    .from(circles)
+    .innerJoin(circleMembers, eq(circleMembers.circleId, circles.id))
+    .where(isMember(circleId, userId));
+  if (!match) throw new TRPCError({ code: "NOT_FOUND", message: "Circle not found" });
+  return match.circle;
 }
 
 export const mealMomentRouter = router({
@@ -89,106 +88,43 @@ export const mealMomentRouter = router({
     .input(
       z.object({
         circleId: z.string(),
-        cursor: z.string().nullish(),
+        cursor: cursorSchema.nullish(),
         limit: z.number().int().min(1).max(50).default(20),
       })
     )
     .output(z.any())
     .query(async ({ ctx, input }) => {
-      // Membership gate.
-      const member = await ctx.prisma.circleMember.findUnique({
-        where: {
-          circleId_userId: { circleId: input.circleId, userId: ctx.user.id },
-        },
+      await requireCircle(input.circleId, ctx.user.id);
+      const moments = await ctx.db.query.mealMoments.findMany({
+        where: and(
+          eq(mealMoments.circleId, input.circleId),
+          afterCursor(input.cursor, mealMoments.firedAt, mealMoments.id)
+        ),
+        with: withEntries,
+        orderBy: [desc(mealMoments.firedAt), desc(mealMoments.id)],
+        limit: input.limit + 1,
       });
-      if (!member) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Circle not found" });
-      }
-
-      const moments = await ctx.prisma.mealMoment.findMany({
-        where: { circleId: input.circleId },
-        include: {
-          entries: {
-            include: {
-              user: { select: { id: true, name: true } },
-              reactions: {
-                select: { emoji: true, userId: true },
-              },
-            },
-          },
-        },
-        orderBy: { firedAt: "desc" },
-        take: input.limit + 1,
-        ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}),
-      });
-
-      const hasMore = moments.length > input.limit;
-      const sliced = hasMore ? moments.slice(0, input.limit) : moments;
-
-      return {
-        items: sliced.map((m) => ({
-          id: m.id,
-          kind: m.kind,
-          label: m.label,
-          firedAt: m.firedAt,
-          closesAt: m.closesAt,
-          gridImageUrl: m.gridImageUrl,
-          triggeredByUserId: m.triggeredByUserId,
-          entries: m.entries.map((e) => ({
-            id: e.id,
-            userId: e.userId,
-            userName: e.user.name,
-            foodEntryId: e.foodEntryId,
-            photoUrl: e.photoUrl,
-            note: e.note,
-            mood: e.mood,
-            loggedAtMs: e.loggedAtMs,
-            reactions: e.reactions,
-          })),
-        })),
-        nextCursor: hasMore ? sliced[sliced.length - 1].id : null,
-      };
+      const page = toPage(moments, input.limit, (moment) => moment.firedAt);
+      return { ...page, items: page.items.map(toFeedItem) };
     }),
 
-  // Get or lazily-generate the DayCard for a circle on a given local date.
+  // What a circle ate on a local date. The app draws the shareable card from this.
   dayCard: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/circles/{circleId}/day-card" } })
     .input(
       z.object({
         circleId: z.string(),
         // Y-M-D in the circle's local timezone.
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        date: isoDateSchema,
       })
     )
     .output(z.any())
-    .query(async ({ ctx, input }) => {
-      const member = await ctx.prisma.circleMember.findUnique({
-        where: {
-          circleId_userId: { circleId: input.circleId, userId: ctx.user.id },
-        },
-      });
-      if (!member) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Circle not found" });
-      }
-      // Stored as midnight UTC of the local date (matches the nightly job).
-      const dateStart = new Date(input.date + "T00:00:00.000Z");
-      const existing = await ctx.prisma.dayCard.findUnique({
-        where: { circleId_date: { circleId: input.circleId, date: dateStart } },
-      });
-      if (existing) {
-        return existing;
-      }
-      // Lazy generation — caller can refetch after.
-      try {
-        const { composeDayCard } = await import(
-          "../services/momentImageComposer"
-        );
-        const generated = await composeDayCard(input.circleId, dateStart);
-        return generated;
-      } catch (err) {
-        console.error("dayCard lazy compose failed:", err);
-        return null;
-      }
+    .query(async ({ ctx, input: { circleId, date } }) => {
+      const circle = await requireCircle(circleId, ctx.user.id);
+      const moments = await momentsOnLocalDate(circleId, circle.timezone, date);
+      return moments.length > 0
+        ? { circleId, name: circle.name, emoji: circle.emoji, date, moments }
+        : null;
     }),
 
   // Submit a plate photo for a moment. Creates a FoodEntry, atomically
@@ -204,100 +140,52 @@ export const mealMomentRouter = router({
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const moment = await requireMomentMembership(
-        ctx.prisma,
-        input.momentId,
-        ctx.user.id
-      );
+      const me = ctx.user.id;
+      const moment = await requireMomentMembership(input.momentId, me);
+      const { circle } = moment;
 
-      // Today in UTC — keeps the FoodEntry on the day the moment fired
-      // (loose consistency with how food.log treats consumedAt).
-      const todayYMD = moment.firedAt.toISOString().slice(0, 10);
-
-      const entry = await createFoodEntry({
-        userId: ctx.user.id,
-        consumedAtDate: todayYMD,
-        data: {
-          name: input.entry.name,
-          brand: input.entry.brand,
-          imageUrl: input.entry.imageUrl,
-          calories: input.entry.calories,
-          protein: input.entry.protein,
-          carbs: input.entry.carbs,
-          fat: input.entry.fat,
-          fiber: input.entry.fiber,
-          sugar: input.entry.sugar,
-          sodium: input.entry.sodium,
-          servingSize: input.entry.servingSize,
-          servingUnit: input.entry.servingUnit,
-          mealType: inferMealTypeFromLabel(moment.label),
-          mood: input.entry.mood,
-          note: input.entry.note,
-          isManualEntry: input.entry.isManualEntry,
-          dataSource: input.entry.dataSource,
-          fatSecretId: input.entry.fatSecretId,
-        },
+      const [entry] = await logFoodEntries({
+        userId: me,
+        // The food counts for the day the moment fired, even if logged after midnight.
+        date: moment.firedAt.toISOString().slice(0, 10),
+        entries: [{ ...input.entry, mealType: inferMealTypeFromLabel(moment.label) }],
       });
 
-      const loggedAtMs = Date.now() - moment.firedAt.getTime();
+      const slot = {
+        foodEntryId: entry.id,
+        photoUrl: entry.imageUrl,
+        note: entry.note,
+        mood: entry.mood,
+        loggedAtMs: Date.now() - moment.firedAt.getTime(),
+      };
+      await ctx.db
+        .insert(mealMomentEntries)
+        // Someone who joined after the moment fired has no slot yet.
+        .values({ momentId: moment.id, userId: me, ...slot })
+        .onConflictDoUpdate({
+          target: [mealMomentEntries.momentId, mealMomentEntries.userId],
+          set: { ...slot, updatedAt: new Date() },
+        });
 
-      // Upsert the moment slot. The slot was pre-created when the moment
-      // fired, but we tolerate the case where it wasn't (e.g., a member
-      // joined the circle after the moment fired).
-      await ctx.prisma.mealMomentEntry.upsert({
-        where: {
-          momentId_userId: { momentId: moment.id, userId: ctx.user.id },
-        },
-        update: {
-          foodEntryId: entry.id,
-          photoUrl: input.entry.imageUrl ?? null,
-          note: input.entry.note ?? null,
-          mood: input.entry.mood ?? null,
-          loggedAtMs,
-        },
-        create: {
-          momentId: moment.id,
-          userId: ctx.user.id,
-          foodEntryId: entry.id,
-          photoUrl: input.entry.imageUrl ?? null,
-          note: input.entry.note ?? null,
-          mood: input.entry.mood ?? null,
-          loggedAtMs,
-        },
-      });
-
-      // Notify other circle members that someone logged.
-      const others = moment.circle.members
-        .filter((m) => m.userId !== ctx.user.id)
-        .map((m) => m.userId);
-
-      const submitterName = ctx.user.name || "Someone";
-      await Promise.all(
-        others.map((userId) =>
-          sendNotificationToUser(userId, {
-            title: `${moment.circle.emoji} ${moment.circle.name}`,
-            body: `${submitterName} logged for ${moment.label}`,
+      inBackground(
+        "Moment notification",
+        sendNotification(
+          circle.members.map((member) => member.userId).filter((userId) => userId !== me),
+          {
+            title: `${circle.emoji} ${circle.name}`,
+            body: `${ctx.user.name || "Someone"} logged for ${moment.label}`,
             tag: `circle-moment-logged-${moment.id}`,
-            url: `eato://circle/${moment.circle.id}/moment/${moment.id}`,
+            url: `eato://circle/${circle.id}/moment/${moment.id}`,
             data: {
               type: "CIRCLE_MOMENT_LOGGED",
-              circleId: moment.circle.id,
+              circleId: circle.id,
               momentId: moment.id,
               foodEntryId: entry.id,
             },
-          }).catch((err) =>
-            console.error(`Notify ${userId} of moment log failed:`, err)
-          )
+          }
         )
       );
-
-      // Check + unlock circle badges.
-      await maybeUnlockCircleBadges(
-        ctx.prisma,
-        ctx.user.id,
-        moment.id,
-        moment.circle.id
-      );
+      await unlockCircleBadges(me, moment.id, circle);
 
       return entry;
     }),
@@ -313,130 +201,75 @@ export const mealMomentRouter = router({
       })
     )
     .output(z.object({ active: z.boolean() }))
-    .mutation(async ({ ctx, input }) => {
-      const slot = await ctx.prisma.mealMomentEntry.findUnique({
-        where: { id: input.entryId },
-        include: {
-          moment: {
-            select: {
-              circleId: true,
-              circle: { select: { members: { select: { userId: true } } } },
-            },
-          },
-        },
+    .mutation(async ({ ctx, input: { entryId, emoji } }) => {
+      const slot = await ctx.db.query.mealMomentEntries.findFirst({
+        where: eq(mealMomentEntries.id, entryId),
+        columns: { momentId: true },
       });
-      if (!slot) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
-      }
-      const isMember = slot.moment.circle.members.some(
-        (m) => m.userId === ctx.user.id
-      );
-      if (!isMember) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Not a member of this circle" });
-      }
+      if (!slot) throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
+      await requireMomentMembership(slot.momentId, ctx.user.id);
 
-      // Toggle: remove if exists, create if not.
-      const existing = await ctx.prisma.mealMomentReaction.findUnique({
-        where: {
-          entryId_userId_emoji: {
-            entryId: input.entryId,
-            userId: ctx.user.id,
-            emoji: input.emoji,
-          },
-        },
-      });
-      if (existing) {
-        await ctx.prisma.mealMomentReaction.delete({
-          where: { id: existing.id },
-        });
-        return { active: false };
-      }
-      await ctx.prisma.mealMomentReaction.create({
-        data: {
-          entryId: input.entryId,
-          userId: ctx.user.id,
-          emoji: input.emoji,
-        },
-      });
+      const removed = await ctx.db
+        .delete(mealMomentReactions)
+        .where(
+          and(
+            eq(mealMomentReactions.entryId, entryId),
+            eq(mealMomentReactions.userId, ctx.user.id),
+            eq(mealMomentReactions.emoji, emoji)
+          )
+        );
+      if (removed.meta.changes > 0) return { active: false };
+
+      await ctx.db
+        .insert(mealMomentReactions)
+        .values({ entryId, userId: ctx.user.id, emoji })
+        .onConflictDoNothing();
       return { active: true };
     }),
 });
 
-// Award circle-related badges. Idempotent — safe to call after every submit.
-async function maybeUnlockCircleBadges(
-  prisma: import("@prisma/client").PrismaClient,
+/** Unlocks the circle badges earned by a submit. */
+async function unlockCircleBadges(
   userId: string,
   momentId: string,
-  circleId: string
+  circle: { id: string; members: unknown[] }
 ): Promise<void> {
-  const unlocked = await prisma.achievement.findMany({
-    where: { userId },
-    select: { badgeId: true },
-  });
-  const has = new Set(unlocked.map((a) => a.badgeId));
-  const toUnlock: string[] = [];
+  const [unlocked, slots, recent] = await db.batch([
+    db.query.achievements.findMany({
+      where: eq(achievements.userId, userId),
+      columns: { badgeId: true },
+    }),
+    db.query.mealMomentEntries.findMany({
+      where: and(eq(mealMomentEntries.momentId, momentId), isNotNull(mealMomentEntries.foodEntryId)),
+      columns: { id: true },
+    }),
+    db
+      .select({ firedAt: mealMoments.firedAt })
+      .from(mealMomentEntries)
+      .innerJoin(mealMoments, eq(mealMoments.id, mealMomentEntries.momentId))
+      .where(
+        and(
+          eq(mealMomentEntries.userId, userId),
+          isNotNull(mealMomentEntries.foodEntryId),
+          eq(mealMoments.circleId, circle.id)
+        )
+      )
+      .orderBy(desc(mealMomentEntries.createdAt))
+      .limit(50),
+  ]);
 
-  // circle_first_moment — any successful moment submit.
-  if (!has.has("circle_first_moment")) {
-    toUnlock.push("circle_first_moment");
-  }
+  const days = new Set(recent.map(({ firedAt }) => firedAt.toISOString().slice(0, 10)));
+  const earned = {
+    circle_first_moment: true,
+    circle_full_house: slots.length >= circle.members.length,
+    circle_seven_day: days.size >= 7,
+  };
+  const has = new Set(unlocked.map((achievement) => achievement.badgeId));
+  const newBadges = Object.entries(earned).flatMap(([badgeId, isEarned]) =>
+    isEarned && !has.has(badgeId) ? [badgeId] : []
+  );
+  if (newBadges.length === 0) return;
 
-  // circle_full_house — every member of the moment's circle has logged.
-  if (!has.has("circle_full_house")) {
-    const moment = await prisma.mealMoment.findUnique({
-      where: { id: momentId },
-      include: {
-        entries: { select: { foodEntryId: true } },
-        circle: { select: { members: { select: { userId: true } } } },
-      },
-    });
-    if (moment) {
-      const filled = moment.entries.filter((e) => e.foodEntryId).length;
-      if (filled >= moment.circle.members.length) {
-        toUnlock.push("circle_full_house");
-      }
-    }
-  }
-
-  // circle_seven_day — 7 consecutive moment submits in this circle.
-  // Cheap check: count distinct days with at least one submitted slot,
-  // among the user's last 7 entries in this circle.
-  if (!has.has("circle_seven_day")) {
-    const recent = await prisma.mealMomentEntry.findMany({
-      where: {
-        userId,
-        foodEntryId: { not: null },
-        moment: { circleId },
-      },
-      include: { moment: { select: { firedAt: true } } },
-      orderBy: { createdAt: "desc" },
-      take: 50,
-    });
-    const days = new Set<string>();
-    for (const e of recent) {
-      days.add(e.moment.firedAt.toISOString().slice(0, 10));
-    }
-    if (days.size >= 7) {
-      toUnlock.push("circle_seven_day");
-    }
-  }
-
-  for (const badgeId of toUnlock) {
-    try {
-      await prisma.achievement.create({ data: { userId, badgeId } });
-    } catch {
-      // Duplicate-key — already unlocked.
-    }
-  }
-
-  if (toUnlock.length > 0) {
-    const { BADGES } = await import("@/lib/gamification/badges");
-    const { notifyBadgeUnlocked } = await import("@/lib/notifications/triggers");
-    const names = toUnlock
-      .map((id) => BADGES[id]?.name)
-      .filter(Boolean) as string[];
-    if (names.length > 0) {
-      notifyBadgeUnlocked(userId, names).catch(() => {});
-    }
-  }
+  await runBatch(unlockBadges(userId, newBadges));
+  inBackground("Badge notification", notifyBadgesUnlocked(userId, newBadges));
 }

@@ -1,48 +1,55 @@
-import { prisma } from "@/lib/prisma";
-import { sendAPNsNotification } from "./apn-push";
-import type { NotificationPayload, SendResult } from "./types";
+import { and, eq, getTableColumns, inArray, or, isNull } from "drizzle-orm";
+import { db } from "@/db";
+import { notificationSettings, pushSubscriptions } from "@/db/schema";
+import { sendToDevice } from "./apns";
+import type { NotificationPayload } from "./types";
+
+type Setting =
+  | "friendFoodLogged"
+  | "friendGoalReached"
+  | "friendAdded"
+  | "receiveNudges"
+  | "circleMealMomentEnabled"
+  | "circleAdhocCallsEnabled";
 
 /**
- * Send a notification to all of a user's devices. Triggers call this rather
- * than the APNs sender so the delivery channel can change in one place.
+ * Sends a push to every device of the given users and returns how many were
+ * delivered. With `setting`, skips users who turned that kind off. Users without a
+ * settings row have everything on.
  */
-export async function sendNotificationToUser(
-  userId: string,
-  payload: NotificationPayload
-): Promise<SendResult> {
-  return sendAPNsNotification(userId, payload);
-}
+export async function sendNotification(
+  userIds: string[],
+  payload: NotificationPayload,
+  setting?: Setting
+): Promise<number> {
+  if (userIds.length === 0) return 0;
 
-/**
- * Check if user has any registered iOS device. The platform filter skips
- * rows the retired web client left behind.
- */
-export async function userHasAnySubscription(userId: string): Promise<boolean> {
-  const count = await prisma.pushSubscription.count({
-    where: { userId, platform: "ios" },
-  });
-  return count > 0;
-}
+  const devices = await db
+    .select(getTableColumns(pushSubscriptions))
+    .from(pushSubscriptions)
+    .leftJoin(notificationSettings, eq(notificationSettings.userId, pushSubscriptions.userId))
+    .where(
+      and(
+        inArray(pushSubscriptions.userId, userIds),
+        setting &&
+          or(isNull(notificationSettings.id), eq(notificationSettings[setting], true))
+      )
+    );
 
-/**
- * Check if user has notifications enabled for a specific type
- */
-export async function isNotificationEnabled(
-  userId: string,
-  settingKey:
-    | "friendFoodLogged"
-    | "friendGoalReached"
-    | "friendAdded"
-    | "receiveNudges"
-): Promise<boolean> {
-  const settings = await prisma.notificationSettings.findUnique({
-    where: { userId },
-  });
-
-  // If no settings exist, use defaults (all enabled)
-  if (!settings) {
-    return true;
-  }
-
-  return settings[settingKey];
+  const delivered = await Promise.all(
+    devices.map(async (device) => {
+      try {
+        const result = await sendToDevice(device.apnToken, payload);
+        if (!result || result.success) return !!result;
+        console.error(`Push to device ${device.id} failed: ${result.error}`);
+        if (result.tokenIsDead) {
+          await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, device.id));
+        }
+      } catch (error) {
+        console.error(`Push to device ${device.id} failed:`, error);
+      }
+      return false;
+    })
+  );
+  return delivered.filter(Boolean).length;
 }

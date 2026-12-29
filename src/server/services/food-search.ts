@@ -7,23 +7,16 @@
 import { searchProducts } from "./fatsecret";
 import { getCachedResults, cacheResults } from "./search-cache";
 import { translateToEnglish, mightNeedTranslation } from "./translation";
-import {
-  searchLocalDatabase,
-  updatePopularity,
-  trackSearchDemand,
-  isLocalSearchEnabled,
-  getMinLocalResults,
-} from "./local-food-search";
+import { inBackground } from "@/lib/background";
 import type { FoodProduct, FoodSearchResult, TranslationInfo } from "@/types/food";
 
 /**
  * Search for foods across all available sources.
  * Flow:
  * 1. Translate query if non-English
- * 2. Check local database cache (if enabled)
- * 3. Check search result cache
- * 4. Query FatSecret API
- * 5. Cache and return results
+ * 2. Check search result cache
+ * 3. Query FatSecret API
+ * 4. Cache and return results
  */
 export async function searchFoods(
   query: string,
@@ -47,35 +40,7 @@ export async function searchFoods(
     }
   }
 
-  // Step 2: Try local database first (if enabled)
-  if (isLocalSearchEnabled()) {
-    const localResult = await searchLocalDatabase(searchQuery, page, pageSize, {
-      wholeFoodsOnly: false,
-    });
-
-    // If we have enough local results, use them
-    if (localResult.products.length >= getMinLocalResults()) {
-      // Update popularity for returned products
-      const sourceIds = localResult.products.map((p) => p.id);
-      updatePopularity(sourceIds).catch(console.error);
-
-      return {
-        products: localResult.products,
-        totalCount: localResult.totalCount,
-        page,
-        hasMore: localResult.totalCount > page * pageSize,
-        sources: {
-          fatsecret: { count: 0 },
-        },
-        translationInfo,
-      };
-    }
-
-    // Track this query for demand-based scraping
-    trackSearchDemand(searchQuery).catch(console.error);
-  }
-
-  // Step 3: Check cache (only for page 1, using translated query)
+  // Step 2: Check cache (only for page 1, using translated query)
   if (page === 1) {
     const cached = await getCachedResults(searchQuery);
     if (cached) {
@@ -88,7 +53,7 @@ export async function searchFoods(
     }
   }
 
-  // Step 4: Query FatSecret API
+  // Step 3: Query FatSecret API
   let products: FoodProduct[] = [];
   let totalCount = 0;
   let error: string | undefined;
@@ -113,9 +78,9 @@ export async function searchFoods(
     translationInfo,
   };
 
-  // Step 5: Cache results for page 1 only (fire-and-forget)
+  // Step 4: Cache results for page 1 only
   if (page === 1 && products.length > 0) {
-    cacheResults(searchQuery, result).catch(console.error);
+    inBackground("Search caching", cacheResults(searchQuery, result));
   }
 
   return result;
