@@ -130,10 +130,17 @@ eato/
 - **profile**: Profile CRUD, BMR/TDEE calculations, calorie goal updates, energy unit preferences
 - **food**: FatSecret search, barcode lookup, food entry CRUD, favorites, recents, frequents
 - **stats**: Daily/weekly summaries with meal breakdown, streak data, rest days
+- **shoppingList**: Shopping lists sent by Claude; list, check off, delete
 - **recipe**: Recipe CRUD with ingredient management and nutrition calculation
 - **notification**: Push subscription management, friend-gated nudges, friend* notification settings
 - **mealEstimation**: Meal calculator for estimating nutrition from ingredient list
 - **achievements**: Badge queries and unlock checking, theme/avatar-frame customization
+
+### Claude Connector (MCP)
+- `/mcp` is a remote MCP server that people add to Claude as a custom connector; tools live in `src/server/mcp/tools.ts` and call the tRPC routers
+- Clerk is the OAuth server; access tokens must have `MCP_RESOURCE_URL` as their audience
+- `/mcp` and `/.well-known/*` are outside `/api`, so the `x-api-key` check in `src/proxy.ts` does not apply to them
+- Tools can read and add recipes and shopping lists; they cannot change or delete anything
 
 ### Data Flow Patterns
 - tRPC client fetches data from API routes
@@ -170,6 +177,7 @@ FATSECRET_CLIENT_SECRET=...
 GOOGLE_TRANSLATE_API_KEY=...
 NEXT_PUBLIC_VAPID_PUBLIC_KEY=...
 VAPID_PRIVATE_KEY=...
+MCP_RESOURCE_URL=https://<host>/mcp
 ```
 
 ### Health Check

@@ -31,6 +31,7 @@ model User {
   dailyLogs     DailyLog[]
   recipes       Recipe[]
   favoriteFoods FavoriteFood[]
+  shoppingLists ShoppingList[]
 
   // Push notifications
   pushSubscriptions    PushSubscription[]
@@ -252,6 +253,9 @@ model Recipe {
 
   // Ingredients
   ingredients RecipeIngredient[]
+
+  // Cooking steps, in order
+  instructions String[] @default([])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -805,4 +809,35 @@ model DayCard {
 
   @@unique([circleId, date])
   @@index([circleId])
+}
+
+// Shopping list, usually sent by Claude through the MCP connector (src/app/mcp).
+model ShoppingList {
+  id     String @id @default(auto()) @map("_id") @db.ObjectId
+  userId String @db.ObjectId
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name  String
+  items ShoppingListItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model ShoppingListItem {
+  id     String       @id @default(auto()) @map("_id") @db.ObjectId
+  listId String       @db.ObjectId
+  list   ShoppingList @relation(fields: [listId], references: [id], onDelete: Cascade)
+
+  name      String
+  // Free text, because shops sell in packs, bunches and tins as well as grams.
+  quantity  String?
+  checked   Boolean @default(false)
+  sortOrder Int     @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([listId])
 }

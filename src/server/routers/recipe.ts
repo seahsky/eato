@@ -33,6 +33,7 @@ const createRecipeSchema = z.object({
   yieldWeight: z.number().min(1),
   yieldUnit: z.string().default("g"),
   ingredients: z.array(ingredientSchema).min(1),
+  instructions: z.array(z.string().min(1).max(2000)).max(50).optional(),
 });
 
 // Zod schema for logging a recipe portion
@@ -95,6 +96,7 @@ export const recipeRouter = router({
           imageUrl: input.imageUrl,
           yieldWeight: input.yieldWeight,
           yieldUnit: input.yieldUnit,
+          instructions: input.instructions,
           ...nutrition,
           ingredients: {
             create: input.ingredients.map((ing, index) => ({
@@ -254,6 +256,7 @@ export const recipeRouter = router({
             imageUrl: input.data.imageUrl,
             yieldWeight: input.data.yieldWeight,
             yieldUnit: input.data.yieldUnit,
+            instructions: input.data.instructions,
             ...nutrition,
             ingredients: {
               create: input.data.ingredients.map((ing, index) => ({

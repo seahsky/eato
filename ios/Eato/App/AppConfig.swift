@@ -11,6 +11,14 @@ enum AppConfig {
         return url
     }()
 
+    /// The address people paste into Claude. The backend serves it at `/mcp`, outside `/api/rest`.
+    static let claudeConnectorURL: URL = {
+        guard let url = URL(string: "/mcp", relativeTo: apiBaseURL)?.absoluteURL else {
+            preconditionFailure("EatoAPIBaseURL cannot form the Claude connector URL")
+        }
+        return url
+    }()
+
     static let clerkPublishableKey: String = {
         guard
             let value = Bundle.main.object(forInfoDictionaryKey: "EatoClerkPublishableKey") as? String,

@@ -11,6 +11,7 @@ import { healthRouter } from "./health";
 import { friendRouter } from "./friend";
 import { circleRouter } from "./circle";
 import { mealMomentRouter } from "./meal-moment";
+import { shoppingListRouter } from "./shopping-list";
 
 export const appRouter = router({
   health: healthRouter,
@@ -25,6 +26,7 @@ export const appRouter = router({
   friend: friendRouter,
   circle: circleRouter,
   mealMoment: mealMomentRouter,
+  shoppingList: shoppingListRouter,
 });
 
 export type AppRouter = typeof appRouter;
