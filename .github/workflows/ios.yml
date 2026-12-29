@@ -34,6 +34,7 @@ jobs:
           cat > Config/Local.xcconfig <<'EOF'
           DEVELOPMENT_TEAM =
           CLERK_PUBLISHABLE_KEY = pk_test_ci_placeholder
+          API_KEY = ci_placeholder
           EOF
 
       - name: Generate project
