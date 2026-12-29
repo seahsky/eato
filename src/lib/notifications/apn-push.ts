@@ -2,14 +2,13 @@ import { prisma } from "@/lib/prisma";
 import type { NotificationPayload, SendResult } from "./types";
 
 /**
- * APNs sender. Matches the `sendWebPushNotification` signature so the
- * dispatcher (sender.ts) can fan out to both without caring about platform.
+ * APNs sender, called through the dispatcher in sender.ts.
  *
  * Actual APN delivery uses the apn-provider module (created on demand from
  * the APN_KEY_ID / APN_TEAM_ID / APN_BUNDLE_ID / APN_PRIVATE_KEY env vars).
  * If the module or env vars are missing we no-op gracefully — this keeps
- * local dev and the web-only deployment path working without forcing
- * every environment to install @parse/node-apn.
+ * local dev working without forcing every environment to install
+ * @parse/node-apn.
  */
 export async function sendAPNsNotification(
   userId: string,
@@ -122,7 +121,6 @@ async function buildAPNProvider(): Promise<APNProvider | null> {
     // @ts-expect-error optional peer dependency; only installed when APNs is configured
     apn = (await import("@parse/node-apn")) as ApnModule;
   } catch {
-    // eslint-disable-next-line no-console
     console.warn("[apn] @parse/node-apn not installed — iOS pushes disabled");
     return null;
   }

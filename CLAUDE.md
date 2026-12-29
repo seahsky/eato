@@ -28,14 +28,17 @@
 
 ## Project Overview
 
-Eato is a mobile-first calorie tracking app for couples to track their daily calorie intake and reach health goals together. The app features a Next.js frontend and API backend in a single application.
+Eato is a calorie tracking app for couples to track their daily calorie intake and reach health goals together.
+The app in `ios/` (native SwiftUI, iOS 17+) is the only client.
+The Next.js project at the repo root is its backend: API routes only, no user-facing pages.
+The web client is retired, so do not add web UI, Web Push, or browser code.
 
 ### Core Features
 - Calorie tracking with FatSecret food database search and manual entry
 - BMR (Basal Metabolic Rate) and TDEE (Total Daily Energy Expenditure) calculator
 - Recipe builder with per-100g nutrition calculation
 - Friends: many-to-many connections via 6-char codes; read-only feed of friends' meals
-- Push notifications (Web Push + APNs)
+- Push notifications (APNs)
 - Gamification system (streaks, achievements across consistency/logging/goals/social, rest days)
 - Daily and weekly statistics with visual progress indicators
 
@@ -45,13 +48,14 @@ Eato is a mobile-first calorie tracking app for couples to track their daily cal
 
 ```
 eato/
-├── src/
-│   ├── app/               # Next.js App Router (pages + API routes)
+├── ios/                   # The app: SwiftUI client (see ios/README.md)
+├── src/                   # Backend
+│   ├── app/               # Next.js API routes (root layout only, no pages)
 │   ├── server/            # tRPC routers and services
 │   ├── lib/               # Shared utilities
-│   └── trpc/              # tRPC client configuration
+│   └── types/             # Shared types
 ├── prisma/                # Database schema
-├── Dockerfile             # Production build
+├── Dockerfile             # Backend production build
 └── docs/                  # Additional documentation
 ```
 
@@ -59,15 +63,24 @@ eato/
 
 ## Tech Stack
 
-### Next.js App
+### App
 
 | Layer | Technology |
 |-------|------------|
-| Framework | Next.js 16 (App Router) |
-| API | tRPC + trpc-openapi (REST endpoints) |
+| UI | SwiftUI (iOS 17+), project generated with XcodeGen |
+| API client | Hand-written `APIClient` over the REST endpoints |
+| Authentication | Clerk iOS SDK |
+| Push Notifications | APNs |
+
+### Backend
+
+| Layer | Technology |
+|-------|------------|
+| Framework | Next.js 16 (route handlers) |
+| API | tRPC + trpc-to-openapi (REST endpoints) |
 | Database | MongoDB with Prisma ORM |
 | Authentication | Clerk (webhooks for user sync) |
-| Push Notifications | Web Push (VAPID) + Expo Push |
+| Push Notifications | APNs (`@parse/node-apn`, see docs/apn-setup.md) |
 | Food Database | FatSecret Platform API |
 | Translation | Google Cloud Translation API |
 | Validation | Zod |
@@ -99,7 +112,7 @@ eato/
 - **DailyLog**: Many-to-one with User. Aggregated daily totals with unique constraint on userId + date.
 - **Recipe**: Many-to-one with User. Custom recipes with ingredients and per-100g nutrition.
 - **Achievement**: Many-to-one with User. Unlocked badges and milestones.
-- **PushSubscription**: Many-to-one with User. Web Push or APNs tokens per device.
+- **PushSubscription**: Many-to-one with User. One APNs token per device.
 - **Friendship**: One row per pair (userAId < userBId), status PENDING/ACCEPTED. Cascade-deletes on either side.
 - **FriendCode**: Personal redeemable code for a user (24h TTL). One active code per user.
 
@@ -136,15 +149,16 @@ eato/
 - **achievements**: Badge queries and unlock checking, theme/avatar-frame customization
 
 ### Data Flow Patterns
-- tRPC client fetches data from API routes
-- API returns JSON via tRPC or REST endpoints
-- React Server Components and client components handle rendering
-- Mutations trigger cache invalidation to sync state
+- The app calls the REST endpoints under `/api/rest`, which trpc-to-openapi generates from the tRPC routers
+- Requests carry a Clerk bearer token and an `x-api-key` header that must match `MOBILE_API_KEY`
+- After a router change, run `npm run openapi:emit` to update `docs/openapi.json`
 
 ### External Integrations
 - **Clerk**: Authentication with webhook sync for user lifecycle
 - **FatSecret**: Primary food database API (OAuth 2.0)
-- **Firebase**: Push notifications for web
+- **APNs**: Push notifications to the app
+- **Cloudflare R2**: Photo storage
+- **OpenAI**: Food photo analysis
 - **Google Translate**: Non-English food search translation
 - **MongoDB**: Document database via Prisma ORM
 
@@ -153,7 +167,7 @@ eato/
 ## Deployment
 
 ### Dockerfile Architecture
-The app uses a Docker build:
+The backend uses a Docker build (`ios/` is excluded):
 1. **Stage 1 (build)**: Installs deps, generates Prisma client, builds Next.js
 2. **Stage 2 (runtime)**: Copies build artifacts, runs Next.js on port 8080
 
@@ -168,8 +182,13 @@ CLERK_WEBHOOK_SECRET=whsec_...
 FATSECRET_CLIENT_ID=...
 FATSECRET_CLIENT_SECRET=...
 GOOGLE_TRANSLATE_API_KEY=...
-NEXT_PUBLIC_VAPID_PUBLIC_KEY=...
-VAPID_PRIVATE_KEY=...
+OPENAI_API_KEY=...
+MOBILE_API_KEY=...
+R2_ACCOUNT_ID=...
+R2_ACCESS_KEY_ID=...
+R2_SECRET_ACCESS_KEY=...
+R2_BUCKET_NAME=...
+R2_PUBLIC_URL=...
 ```
 
 ### Health Check
