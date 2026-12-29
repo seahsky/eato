@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "eato",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "minify": true,
+  "alias": { "co-body": "./src/co-body-stub.ts" },
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Must equal the address people paste into Claude: Clerk puts it in the tokens.
+  "vars": { "MCP_RESOURCE_URL": "https://eato.seahsky97.workers.dev/mcp" },
+  // Without this, a deploy deletes plain-text variables set in the dashboard.
+  "keep_vars": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "eato",
+      "database_id": "ed665851-2eb0-43ce-9dbe-f65d5f082a56",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Fires scheduled meal moments and clears expired caches (src/server/cron.ts).
+  "triggers": { "crons": ["* * * * *"] }
+}

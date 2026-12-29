@@ -1,6 +1,11 @@
-import { z } from "zod";
-import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
+import { and, asc, count, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { z } from "zod";
+import { db, insertMany, runBatch } from "@/db";
+import { newId } from "@/db/id";
+import { FOOD_DATA_SOURCES, mealEstimationIngredients, mealEstimations } from "@/db/schema";
+import { afterCursor, cursorSchema, toPage } from "../pagination";
+import { router, protectedProcedure } from "../trpc";
 
 // Zod schema for meal estimation ingredients
 const ingredientSchema = z.object({
@@ -12,7 +17,7 @@ const ingredientSchema = z.object({
   matchedProductId: z.string().nullable(),
   matchedProductName: z.string().nullable(),
   matchedProductBrand: z.string().nullable(),
-  dataSource: z.enum(["FATSECRET", "MANUAL", "OPEN_FOOD_FACTS", "USDA"]).nullable(),
+  dataSource: z.enum(FOOD_DATA_SOURCES).nullable(),
   caloriesPer100g: z.number().nullable(),
   proteinPer100g: z.number().nullable(),
   carbsPer100g: z.number().nullable(),
@@ -45,57 +50,34 @@ const updateEstimationSchema = z.object({
   data: createEstimationSchema,
 });
 
+const isOwn = (userId: string, id: string) =>
+  and(eq(mealEstimations.id, id), eq(mealEstimations.userId, userId));
+
+async function findOwnEstimation(userId: string, id: string, message = "Meal estimation not found") {
+  const estimation = await db.query.mealEstimations.findFirst({
+    where: isOwn(userId, id),
+    with: { ingredients: { orderBy: [asc(mealEstimationIngredients.sortOrder), sql`rowid`] } },
+  });
+  if (!estimation) throw new TRPCError({ code: "NOT_FOUND", message });
+  return estimation;
+}
+
 export const mealEstimationRouter = router({
   // Create a new meal estimation
   create: protectedProcedure
     .meta({ openapi: { method: "POST", path: "/meal-estimations" } })
     .input(createEstimationSchema)
     .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      const estimation = await ctx.prisma.mealEstimation.create({
-        data: {
-          userId: ctx.user.id,
-          rawInputText: input.rawInputText,
-          name: input.name,
-          totalCalories: input.totalCalories,
-          totalProtein: input.totalProtein,
-          totalCarbs: input.totalCarbs,
-          totalFat: input.totalFat,
-          totalGrams: input.totalGrams,
-          foodEntryId: input.foodEntryId,
-          ingredients: {
-            create: input.ingredients.map((ing, index) => ({
-              rawLine: ing.rawLine,
-              ingredientName: ing.ingredientName,
-              quantity: ing.quantity,
-              unit: ing.unit,
-              normalizedGrams: ing.normalizedGrams,
-              matchedProductId: ing.matchedProductId,
-              matchedProductName: ing.matchedProductName,
-              matchedProductBrand: ing.matchedProductBrand,
-              dataSource: ing.dataSource,
-              caloriesPer100g: ing.caloriesPer100g,
-              proteinPer100g: ing.proteinPer100g,
-              carbsPer100g: ing.carbsPer100g,
-              fatPer100g: ing.fatPer100g,
-              calories: ing.calories,
-              protein: ing.protein,
-              carbs: ing.carbs,
-              fat: ing.fat,
-              hasMatch: ing.hasMatch,
-              parseError: ing.parseError,
-              sortOrder: ing.sortOrder ?? index,
-            })),
-          },
-        },
-        include: {
-          ingredients: {
-            orderBy: { sortOrder: "asc" },
-          },
-        },
-      });
-
-      return estimation;
+    .mutation(async ({ ctx, input: { ingredients, ...estimation } }) => {
+      const id = newId();
+      await runBatch([
+        ctx.db.insert(mealEstimations).values({ id, userId: ctx.user.id, ...estimation }),
+        ...insertMany(
+          mealEstimationIngredients,
+          ingredients.map((ingredient) => ({ ...ingredient, estimationId: id }))
+        ),
+      ]);
+      return findOwnEstimation(ctx.user.id, id);
     }),
 
   // List user's meal estimations
@@ -105,47 +87,40 @@ export const mealEstimationRouter = router({
       z
         .object({
           limit: z.number().min(1).max(50).default(20),
-          cursor: z.string().optional(),
+          cursor: cursorSchema.optional(),
         })
         .optional()
     )
     .output(z.any())
     .query(async ({ ctx, input }) => {
       const limit = input?.limit ?? 20;
+      const rows = await ctx.db
+        .select({
+          ...getTableColumns(mealEstimations),
+          ingredientCount: count(mealEstimationIngredients.id),
+        })
+        .from(mealEstimations)
+        .leftJoin(
+          mealEstimationIngredients,
+          eq(mealEstimationIngredients.estimationId, mealEstimations.id)
+        )
+        .where(
+          and(
+            eq(mealEstimations.userId, ctx.user.id),
+            afterCursor(input?.cursor, mealEstimations.updatedAt, mealEstimations.id)
+          )
+        )
+        .groupBy(mealEstimations.id)
+        .orderBy(desc(mealEstimations.updatedAt), desc(mealEstimations.id))
+        .limit(limit + 1);
 
-      const estimations = await ctx.prisma.mealEstimation.findMany({
-        where: { userId: ctx.user.id },
-        take: limit + 1,
-        cursor: input?.cursor ? { id: input.cursor } : undefined,
-        orderBy: { updatedAt: "desc" },
-        include: {
-          _count: {
-            select: { ingredients: true },
-          },
-        },
-      });
-
-      let nextCursor: string | undefined = undefined;
-      if (estimations.length > limit) {
-        const nextItem = estimations.pop();
-        nextCursor = nextItem?.id;
-      }
-
+      const page = toPage(rows, limit, (row) => row.updatedAt);
       return {
-        items: estimations.map((est) => ({
-          id: est.id,
-          name: est.name,
-          totalCalories: est.totalCalories,
-          totalProtein: est.totalProtein,
-          totalCarbs: est.totalCarbs,
-          totalFat: est.totalFat,
-          totalGrams: est.totalGrams,
-          ingredientCount: est._count.ingredients,
-          hasBeenLogged: !!est.foodEntryId,
-          createdAt: est.createdAt,
-          updatedAt: est.updatedAt,
+        items: page.items.map(({ userId: _, rawInputText: __, foodEntryId, ...row }) => ({
+          ...row,
+          hasBeenLogged: !!foodEntryId,
         })),
-        nextCursor,
+        nextCursor: page.nextCursor ?? undefined,
       };
     }),
 
@@ -154,96 +129,31 @@ export const mealEstimationRouter = router({
     .meta({ openapi: { method: "GET", path: "/meal-estimations/{id}" } })
     .input(z.object({ id: z.string() }))
     .output(z.any())
-    .query(async ({ ctx, input }) => {
-      const estimation = await ctx.prisma.mealEstimation.findFirst({
-        where: {
-          id: input.id,
-          userId: ctx.user.id,
-        },
-        include: {
-          ingredients: {
-            orderBy: { sortOrder: "asc" },
-          },
-        },
-      });
-
-      if (!estimation) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meal estimation not found",
-        });
-      }
-
-      return estimation;
-    }),
+    .query(({ ctx, input }) => findOwnEstimation(ctx.user.id, input.id)),
 
   // Update meal estimation
   update: protectedProcedure
     .meta({ openapi: { method: "PUT", path: "/meal-estimations/{id}" } })
     .input(updateEstimationSchema)
     .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      // Verify ownership
-      const existing = await ctx.prisma.mealEstimation.findFirst({
-        where: { id: input.id, userId: ctx.user.id },
-      });
-
-      if (!existing) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meal estimation not found or you don't have permission to edit it",
-        });
-      }
-
-      // Delete old ingredients and update estimation
-      await ctx.prisma.mealEstimationIngredient.deleteMany({
-        where: { estimationId: input.id },
-      });
-
-      const estimation = await ctx.prisma.mealEstimation.update({
-        where: { id: input.id },
-        data: {
-          rawInputText: input.data.rawInputText,
-          name: input.data.name,
-          totalCalories: input.data.totalCalories,
-          totalProtein: input.data.totalProtein,
-          totalCarbs: input.data.totalCarbs,
-          totalFat: input.data.totalFat,
-          totalGrams: input.data.totalGrams,
-          foodEntryId: input.data.foodEntryId,
-          ingredients: {
-            create: input.data.ingredients.map((ing, index) => ({
-              rawLine: ing.rawLine,
-              ingredientName: ing.ingredientName,
-              quantity: ing.quantity,
-              unit: ing.unit,
-              normalizedGrams: ing.normalizedGrams,
-              matchedProductId: ing.matchedProductId,
-              matchedProductName: ing.matchedProductName,
-              matchedProductBrand: ing.matchedProductBrand,
-              dataSource: ing.dataSource,
-              caloriesPer100g: ing.caloriesPer100g,
-              proteinPer100g: ing.proteinPer100g,
-              carbsPer100g: ing.carbsPer100g,
-              fatPer100g: ing.fatPer100g,
-              calories: ing.calories,
-              protein: ing.protein,
-              carbs: ing.carbs,
-              fat: ing.fat,
-              hasMatch: ing.hasMatch,
-              parseError: ing.parseError,
-              sortOrder: ing.sortOrder ?? index,
-            })),
-          },
-        },
-        include: {
-          ingredients: {
-            orderBy: { sortOrder: "asc" },
-          },
-        },
-      });
-
-      return estimation;
+    .mutation(async ({ ctx, input: { id, data } }) => {
+      await findOwnEstimation(
+        ctx.user.id,
+        id,
+        "Meal estimation not found or you don't have permission to edit it"
+      );
+      const { ingredients, ...estimation } = data;
+      await runBatch([
+        ctx.db.update(mealEstimations).set(estimation).where(eq(mealEstimations.id, id)),
+        ctx.db
+          .delete(mealEstimationIngredients)
+          .where(eq(mealEstimationIngredients.estimationId, id)),
+        ...insertMany(
+          mealEstimationIngredients,
+          ingredients.map((ingredient) => ({ ...ingredient, estimationId: id }))
+        ),
+      ]);
+      return findOwnEstimation(ctx.user.id, id);
     }),
 
   // Update food entry reference after logging
@@ -257,23 +167,14 @@ export const mealEstimationRouter = router({
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      // Verify ownership
-      const existing = await ctx.prisma.mealEstimation.findFirst({
-        where: { id: input.estimationId, userId: ctx.user.id },
-      });
-
-      if (!existing) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meal estimation not found",
-        });
+      const [estimation] = await ctx.db
+        .update(mealEstimations)
+        .set({ foodEntryId: input.foodEntryId })
+        .where(isOwn(ctx.user.id, input.estimationId))
+        .returning();
+      if (!estimation) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meal estimation not found" });
       }
-
-      const estimation = await ctx.prisma.mealEstimation.update({
-        where: { id: input.estimationId },
-        data: { foodEntryId: input.foodEntryId },
-      });
-
       return estimation;
     }),
 
@@ -283,23 +184,13 @@ export const mealEstimationRouter = router({
     .input(z.object({ id: z.string() }))
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      // Verify ownership
-      const estimation = await ctx.prisma.mealEstimation.findFirst({
-        where: { id: input.id, userId: ctx.user.id },
-      });
-
-      if (!estimation) {
+      const { meta } = await ctx.db.delete(mealEstimations).where(isOwn(ctx.user.id, input.id));
+      if (meta.changes === 0) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Meal estimation not found or you don't have permission to delete it",
         });
       }
-
-      // Delete estimation (cascade deletes ingredients)
-      await ctx.prisma.mealEstimation.delete({
-        where: { id: input.id },
-      });
-
       return { success: true };
     }),
 });

@@ -1,45 +1,33 @@
 import { z } from "zod";
-import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
+import { and, asc, count, desc, eq, gte, lt, max, sql } from "drizzle-orm";
+import { db, runBatch } from "@/db";
+import { favoriteFoods, foodEntries, FOOD_DATA_SOURCES } from "@/db/schema";
+import { isoDateSchema } from "@/lib/openapi-helpers";
+import type { QuickAccessFood } from "@/types/food";
+import { router, protectedProcedure } from "../trpc";
 import { getProductByBarcode, getProductById } from "../services/fatsecret";
 import { searchFoods, searchFoodsFast } from "../services/food-search";
+import {
+  addToDailyLog,
+  dayStart,
+  logFoodEntries,
+  nutritionDelta,
+  type FoodEntry,
+} from "../services/foodLogger";
 import { analyzeFoodImage } from "../services/openai";
-import { presignFoodPhotoUpload, uploadImage } from "../services/r2";
-import { hashQuery, cleanupExpiredCache } from "../services/search-cache";
-import { notifyBadgeUnlocked } from "@/lib/notifications/triggers";
-import {
-  calculateStreakUpdateWithRestDays,
-  calculateWeeklyStreakUpdate,
-  shouldResetRestDays,
-  MAX_REST_DAYS_PER_MONTH,
-} from "@/lib/gamification/streaks";
-import {
-  getStreakBadgesToUnlock,
-  getWeeklyStreakBadgesToUnlock,
-} from "@/lib/gamification/badges";
+import { isOwnPhotoUrl, presignFoodPhotoUpload } from "../services/r2";
+import { cleanupExpiredCache, clearCachedResults } from "../services/search-cache";
 
-// Trailing slash prevents subdomain-bypass (e.g. R2_PUBLIC_URL="https://cdn.eato.app"
-// would accept "https://cdn.eato.app.evil.com/x.jpg" without it).
-const R2_PUBLIC_URL_PREFIX = process.env.R2_PUBLIC_URL
-  ? process.env.R2_PUBLIC_URL.replace(/\/+$/, "") + "/"
-  : null;
-
-const foodEntrySchema = z.object({
+const editableEntrySchema = z.object({
   name: z.string().min(1).max(200),
   barcode: z.string().optional(),
   brand: z.string().max(100).nullable().optional(),
-  // Only accept URLs minted by presignFoodPhotoUpload (or empty/undefined).
-  // Pre-Phase-7a entries left this nil; new entries must be R2-hosted.
-  // Fail-closed: if R2_PUBLIC_URL is unset, reject ALL imageUrls rather than
-  // accepting anything.
+  // Only photos uploaded through presignPhoto.
   imageUrl: z
     .string()
     .max(2048)
-    .refine(
-      (url) =>
-        !url || (R2_PUBLIC_URL_PREFIX !== null && url.startsWith(R2_PUBLIC_URL_PREFIX)),
-      "imageUrl must be an R2 public URL"
-    )
+    .refine((url) => !url || isOwnPhotoUrl(url), "imageUrl must be an R2 public URL")
     .optional(),
   calories: z.number().min(0),
   protein: z.number().min(0).optional(),
@@ -53,14 +41,99 @@ const foodEntrySchema = z.object({
   mealGroupId: z.string().optional(),
   mood: z.string().max(10).optional(),
   note: z.string().max(500).optional(),
-  consumedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format"),
-  isManualEntry: z.boolean().default(false),
-  dataSource: z.enum(["FATSECRET", "MANUAL", "OPEN_FOOD_FACTS", "USDA"]).default("MANUAL"),
+  isManualEntry: z.boolean(),
+  dataSource: z.enum(FOOD_DATA_SOURCES),
   fatSecretId: z.string().optional(),
   // Legacy fields for backward compatibility
   openFoodFactsId: z.string().optional(),
   usdaFdcId: z.number().optional(),
 });
+
+const foodEntrySchema = editableEntrySchema.extend({
+  consumedAt: isoDateSchema,
+  isManualEntry: z.boolean().default(false),
+  dataSource: z.enum(FOOD_DATA_SOURCES).default("MANUAL"),
+});
+
+type FoodIdentity = Pick<FoodEntry, "name" | "fatSecretId" | "openFoodFactsId" | "usdaFdcId">;
+
+function productId(food: FoodIdentity): string {
+  if (food.fatSecretId) return `fs_${food.fatSecretId}`;
+  if (food.openFoodFactsId) return `off_${food.openFoodFactsId}`;
+  if (food.usdaFdcId) return `usda_${food.usdaFdcId}`;
+  return `manual_${food.name}`;
+}
+
+function toQuickAccessFood(
+  entry: FoodEntry,
+  extra: Pick<QuickAccessFood, "isFavorite" | "logCount">
+): QuickAccessFood {
+  const per100g = (value: number | null) =>
+    entry.servingSize > 0 ? Math.round(((value ?? 0) / entry.servingSize) * 100) : 0;
+  return {
+    id: productId(entry),
+    dataSource: entry.dataSource,
+    fatSecretId: entry.fatSecretId,
+    barcode: entry.barcode,
+    fdcId: entry.usdaFdcId,
+    name: entry.name,
+    brand: entry.brand,
+    imageUrl: entry.imageUrl,
+    caloriesPer100g:
+      entry.servingSize > 0 ? per100g(entry.calories) : Math.round(entry.calories),
+    proteinPer100g: per100g(entry.protein),
+    carbsPer100g: per100g(entry.carbs),
+    fatPer100g: per100g(entry.fat),
+    fiberPer100g: per100g(entry.fiber),
+    sugarPer100g: per100g(entry.sugar),
+    sodiumPer100g: per100g(entry.sodium),
+    servingSize: entry.servingSize,
+    servingUnit: entry.servingUnit,
+    servingSizeText: `${entry.servingSize}${entry.servingUnit}`,
+    lastLoggedAt: entry.consumedAt.toISOString(),
+    defaultServingSize: entry.servingSize,
+    defaultServingUnit: entry.servingUnit,
+    ...extra,
+  };
+}
+
+async function findOwnEntry(userId: string, id: string): Promise<FoodEntry> {
+  const entry = await db.query.foodEntries.findFirst({
+    where: and(eq(foodEntries.id, id), eq(foodEntries.userId, userId)),
+  });
+  if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
+  return entry;
+}
+
+const QUICK_ACCESS_LIMIT = 15;
+
+/** Foods the user logged in the last `days` days, grouped by name and brand. */
+function groupedFoods(userId: string, days: number) {
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const timesLogged = count();
+  const lastConsumed = max(foodEntries.consumedAt);
+  const query = db
+    .select({
+      // SQLite fills these from the row that max() picked: the latest entry.
+      entry: foodEntries,
+      timesLogged,
+      lastConsumed,
+      isFavorite: sql<number>`${favoriteFoods.id} is not null`,
+    })
+    .from(foodEntries)
+    .leftJoin(
+      favoriteFoods,
+      and(
+        eq(favoriteFoods.userId, foodEntries.userId),
+        eq(favoriteFoods.name, foodEntries.name),
+        sql`coalesce(${favoriteFoods.brand}, '') = coalesce(${foodEntries.brand}, '')`
+      )
+    )
+    .where(and(eq(foodEntries.userId, userId), gte(foodEntries.consumedAt, since)))
+    .groupBy(foodEntries.name, sql`coalesce(${foodEntries.brand}, '')`)
+    .$dynamic();
+  return { query, timesLogged, lastConsumed };
+}
 
 export const foodRouter = router({
   // Unified search across USDA and Open Food Facts
@@ -201,19 +274,6 @@ export const foodRouter = router({
       });
     }),
 
-  // Upload a food photo to R2
-  uploadPhoto: protectedProcedure
-    .input(
-      z.object({
-        image: z.string().max(2 * 1024 * 1024, "Image too large (max ~1.5MB)"),
-        mealGroupId: z.string(),
-      })
-    )
-    .mutation(async ({ ctx, input }) => {
-      const url = await uploadImage(input.image, ctx.user.id, input.mealGroupId);
-      return { url };
-    }),
-
   // Get a presigned PUT URL for direct R2 upload from the iOS client.
   // The client PUTs the image bytes to `uploadUrl`, then sends `publicUrl`
   // back as the entry's imageUrl when calling `food.log`.
@@ -274,146 +334,13 @@ export const foodRouter = router({
     .meta({ openapi: { method: "POST", path: "/food/entries" } })
     .input(foodEntrySchema)
     .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      // Parse YYYY-MM-DD as UTC midnight for consistent date handling across timezones
-      const dayStart = new Date(input.consumedAt + "T00:00:00.000Z");
-      const consumedAt = new Date(input.consumedAt + "T12:00:00.000Z");
-
-      let dailyLog = await ctx.prisma.dailyLog.findUnique({
-        where: { userId_date: { userId: ctx.user.id, date: dayStart } },
+    .mutation(async ({ ctx, input: { consumedAt, ...entry } }) => {
+      const [created] = await logFoodEntries({
+        userId: ctx.user.id,
+        date: consumedAt,
+        entries: [entry],
       });
-
-      const profile = await ctx.prisma.profile.findUnique({
-        where: { userId: ctx.user.id },
-      });
-      const calorieGoal = profile?.calorieGoal ?? 2000;
-
-      if (!dailyLog) {
-        dailyLog = await ctx.prisma.dailyLog.create({
-          data: { userId: ctx.user.id, date: dayStart, calorieGoal },
-        });
-      }
-
-      const entry = await ctx.prisma.foodEntry.create({
-        data: {
-          userId: ctx.user.id,
-          dailyLogId: dailyLog.id,
-          ...input,
-          consumedAt,
-        },
-      });
-
-      const updatedLog = await ctx.prisma.dailyLog.update({
-        where: { id: dailyLog.id },
-        data: {
-          totalCalories: { increment: input.calories },
-          totalProtein: { increment: input.protein ?? 0 },
-          totalCarbs: { increment: input.carbs ?? 0 },
-          totalFat: { increment: input.fat ?? 0 },
-          totalFiber: { increment: input.fiber ?? 0 },
-        },
-      });
-
-      const userData = await ctx.prisma.user.findUnique({
-        where: { id: ctx.user.id },
-        select: {
-          currentStreak: true,
-          longestStreak: true,
-          goalStreak: true,
-          longestGoalStreak: true,
-          lastLogDate: true,
-          streakFreezes: true,
-          restDayDates: true,
-          restDaysRemaining: true,
-          lastRestDayReset: true,
-          weeklyStreak: true,
-          longestWeeklyStreak: true,
-          currentWeekDays: true,
-          weekStartDate: true,
-          achievements: { select: { badgeId: true } },
-          name: true,
-        },
-      });
-
-      if (userData) {
-        const needsRestDayReset = shouldResetRestDays(userData.lastRestDayReset);
-
-        const streakResult = calculateStreakUpdateWithRestDays(
-          {
-            currentStreak: userData.currentStreak,
-            longestStreak: userData.longestStreak,
-            goalStreak: userData.goalStreak,
-            longestGoalStreak: userData.longestGoalStreak,
-            lastLogDate: userData.lastLogDate,
-            streakFreezes: userData.streakFreezes,
-            restDayDates: userData.restDayDates,
-            restDaysRemaining: userData.restDaysRemaining,
-            lastRestDayReset: userData.lastRestDayReset,
-          },
-          consumedAt
-        );
-
-        const weeklyResult = calculateWeeklyStreakUpdate(
-          {
-            weeklyStreak: userData.weeklyStreak,
-            longestWeeklyStreak: userData.longestWeeklyStreak,
-            currentWeekDays: userData.currentWeekDays,
-            weekStartDate: userData.weekStartDate,
-          },
-          consumedAt
-        );
-
-        await ctx.prisma.user.update({
-          where: { id: ctx.user.id },
-          data: {
-            currentStreak: streakResult.newStreak,
-            longestStreak: streakResult.longestStreak,
-            streakFreezes: streakResult.freezesRemaining,
-            lastLogDate: consumedAt,
-            weeklyStreak: weeklyResult.weeklyStreak,
-            longestWeeklyStreak: weeklyResult.longestWeeklyStreak,
-            currentWeekDays: weeklyResult.currentWeekDays,
-            weekStartDate: weeklyResult.weekStartDate,
-            ...(needsRestDayReset && {
-              restDaysRemaining: MAX_REST_DAYS_PER_MONTH,
-              lastRestDayReset: new Date(),
-            }),
-          },
-        });
-
-        const unlockedBadgeIds = userData.achievements.map((a) => a.badgeId);
-        const newDailyBadges = getStreakBadgesToUnlock(streakResult.newStreak, unlockedBadgeIds);
-        const newWeeklyBadges = getWeeklyStreakBadgesToUnlock(weeklyResult.weeklyStreak, unlockedBadgeIds);
-        const newBadges = [...newDailyBadges, ...newWeeklyBadges];
-
-        for (const badgeId of newBadges) {
-          try {
-            await ctx.prisma.achievement.create({
-              data: { userId: ctx.user.id, badgeId },
-            });
-          } catch {
-            // Ignore duplicate key errors
-          }
-        }
-
-        if (newBadges.length > 0) {
-          const { BADGES } = await import("@/lib/gamification/badges");
-          const badgeNames = newBadges
-            .map((id) => BADGES[id]?.name)
-            .filter(Boolean) as string[];
-          notifyBadgeUnlocked(ctx.user.id, badgeNames).catch(() => {});
-        }
-      }
-
-      const goalProgress = updatedLog.totalCalories / updatedLog.calorieGoal;
-      if (!updatedLog.goalMet && goalProgress >= 0.9 && goalProgress <= 1.0) {
-        await ctx.prisma.dailyLog.update({
-          where: { id: dailyLog.id },
-          data: { goalMet: true },
-        });
-      }
-
-      return entry;
+      return created;
     }),
 
   // Batch log multiple food entries at once (meal group)
@@ -423,178 +350,18 @@ export const foodRouter = router({
       z.object({
         entries: z.array(foodEntrySchema).min(1).max(15),
         mealGroupId: z.string(),
-        consumedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format"),
+        consumedAt: isoDateSchema,
       })
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const dayStart = new Date(input.consumedAt + "T00:00:00.000Z");
-      const consumedAt = new Date(input.consumedAt + "T12:00:00.000Z");
-
-      // Get or create daily log
-      const profile = await ctx.prisma.profile.findUnique({
-        where: { userId: ctx.user.id },
+      const { mealGroupId } = input;
+      const entries = await logFoodEntries({
+        userId: ctx.user.id,
+        date: input.consumedAt,
+        entries: input.entries.map(({ consumedAt: _, ...entry }) => ({ ...entry, mealGroupId })),
       });
-      const calorieGoal = profile?.calorieGoal ?? 2000;
-
-      let dailyLog = await ctx.prisma.dailyLog.findUnique({
-        where: {
-          userId_date: {
-            userId: ctx.user.id,
-            date: dayStart,
-          },
-        },
-      });
-
-      if (!dailyLog) {
-        dailyLog = await ctx.prisma.dailyLog.create({
-          data: {
-            userId: ctx.user.id,
-            date: dayStart,
-            calorieGoal,
-          },
-        });
-      }
-
-      // Create all food entries
-      const createdEntries = [];
-      let totalCalories = 0;
-      let totalProtein = 0;
-      let totalCarbs = 0;
-      let totalFat = 0;
-      let totalFiber = 0;
-
-      for (const entryData of input.entries) {
-        const { consumedAt: _entryDate, mealGroupId: _mg, ...rest } = entryData;
-        const entry = await ctx.prisma.foodEntry.create({
-          data: {
-            userId: ctx.user.id,
-            dailyLogId: dailyLog!.id,
-            ...rest,
-            mealGroupId: input.mealGroupId,
-            consumedAt,
-          },
-        });
-        createdEntries.push(entry);
-        totalCalories += entryData.calories;
-        totalProtein += entryData.protein ?? 0;
-        totalCarbs += entryData.carbs ?? 0;
-        totalFat += entryData.fat ?? 0;
-        totalFiber += entryData.fiber ?? 0;
-      }
-
-      // Update daily log totals once
-      const updatedLog = await ctx.prisma.dailyLog.update({
-        where: { id: dailyLog.id },
-        data: {
-          totalCalories: { increment: totalCalories },
-          totalProtein: { increment: totalProtein },
-          totalCarbs: { increment: totalCarbs },
-          totalFat: { increment: totalFat },
-          totalFiber: { increment: totalFiber },
-        },
-      });
-
-      // Update streaks once for the batch
-      const userData = await ctx.prisma.user.findUnique({
-        where: { id: ctx.user.id },
-        select: {
-          currentStreak: true,
-          longestStreak: true,
-          goalStreak: true,
-          longestGoalStreak: true,
-          lastLogDate: true,
-          streakFreezes: true,
-          restDayDates: true,
-          restDaysRemaining: true,
-          lastRestDayReset: true,
-          weeklyStreak: true,
-          longestWeeklyStreak: true,
-          currentWeekDays: true,
-          weekStartDate: true,
-          achievements: { select: { badgeId: true } },
-          name: true,
-        },
-      });
-
-      if (userData) {
-        const needsRestDayReset = shouldResetRestDays(userData.lastRestDayReset);
-        const streakResult = calculateStreakUpdateWithRestDays(
-          {
-            currentStreak: userData.currentStreak,
-            longestStreak: userData.longestStreak,
-            goalStreak: userData.goalStreak,
-            longestGoalStreak: userData.longestGoalStreak,
-            lastLogDate: userData.lastLogDate,
-            streakFreezes: userData.streakFreezes,
-            restDayDates: userData.restDayDates,
-            restDaysRemaining: userData.restDaysRemaining,
-            lastRestDayReset: userData.lastRestDayReset,
-          },
-          consumedAt
-        );
-        const weeklyResult = calculateWeeklyStreakUpdate(
-          {
-            weeklyStreak: userData.weeklyStreak,
-            longestWeeklyStreak: userData.longestWeeklyStreak,
-            currentWeekDays: userData.currentWeekDays,
-            weekStartDate: userData.weekStartDate,
-          },
-          consumedAt
-        );
-
-        await ctx.prisma.user.update({
-          where: { id: ctx.user.id },
-          data: {
-            currentStreak: streakResult.newStreak,
-            longestStreak: streakResult.longestStreak,
-            streakFreezes: streakResult.freezesRemaining,
-            lastLogDate: consumedAt,
-            weeklyStreak: weeklyResult.weeklyStreak,
-            longestWeeklyStreak: weeklyResult.longestWeeklyStreak,
-            currentWeekDays: weeklyResult.currentWeekDays,
-            weekStartDate: weeklyResult.weekStartDate,
-            ...(needsRestDayReset && {
-              restDaysRemaining: MAX_REST_DAYS_PER_MONTH,
-              lastRestDayReset: new Date(),
-            }),
-          },
-        });
-
-        // Check for new badges
-        const unlockedBadgeIds = userData.achievements.map((a) => a.badgeId);
-        const newDailyBadges = getStreakBadgesToUnlock(streakResult.newStreak, unlockedBadgeIds);
-        const newWeeklyBadges = getWeeklyStreakBadgesToUnlock(weeklyResult.weeklyStreak, unlockedBadgeIds);
-        const newBadges = [...newDailyBadges, ...newWeeklyBadges];
-
-        for (const badgeId of newBadges) {
-          try {
-            await ctx.prisma.achievement.create({
-              data: { userId: ctx.user.id, badgeId },
-            });
-          } catch {
-            // Ignore duplicate key errors
-          }
-        }
-
-        if (newBadges.length > 0) {
-          const { BADGES } = await import("@/lib/gamification/badges");
-          const badgeNames = newBadges
-            .map((id) => BADGES[id]?.name)
-            .filter(Boolean) as string[];
-          notifyBadgeUnlocked(ctx.user.id, badgeNames).catch(() => {});
-        }
-      }
-
-      const goalProgress = updatedLog.totalCalories / updatedLog.calorieGoal;
-      if (!updatedLog.goalMet && goalProgress >= 0.9 && goalProgress <= 1.0) {
-        await ctx.prisma.dailyLog.update({
-          where: { id: dailyLog.id },
-          data: { goalMet: true },
-        });
-      }
-
-      return { entries: createdEntries, mealGroupId: input.mealGroupId };
+      return { entries, mealGroupId };
     }),
 
   // Get a single entry by ID
@@ -602,44 +369,25 @@ export const foodRouter = router({
     .meta({ openapi: { method: "GET", path: "/food/entries/{id}" } })
     .input(z.object({ id: z.string() }))
     .output(z.any())
-    .query(async ({ ctx, input }) => {
-      const entry = await ctx.prisma.foodEntry.findFirst({
-        where: {
-          id: input.id,
-          userId: ctx.user.id,
-        },
-      });
-
-      if (!entry) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Entry not found",
-        });
-      }
-
-      return entry;
-    }),
+    .query(({ ctx, input }) => findOwnEntry(ctx.user.id, input.id)),
 
   // Get entries for a date
   getByDate: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/food/entries/by-date" } })
-    .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format") }))
+    .input(z.object({ date: isoDateSchema }))
     .output(z.any())
-    .query(async ({ ctx, input }) => {
-      const dayStart = new Date(input.date + "T00:00:00.000Z");
-      const dayEnd = new Date(input.date + "T23:59:59.999Z");
-      const entries = await ctx.prisma.foodEntry.findMany({
-        where: {
-          userId: ctx.user.id,
-          consumedAt: {
-            gte: dayStart,
-            lte: dayEnd,
-          },
-        },
-        orderBy: { consumedAt: "asc" },
+    .query(({ ctx, input }) => {
+      const start = dayStart(input.date);
+      const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+      return ctx.db.query.foodEntries.findMany({
+        where: and(
+          eq(foodEntries.userId, ctx.user.id),
+          gte(foodEntries.consumedAt, start),
+          lt(foodEntries.consumedAt, end)
+        ),
+        // Entries of a day share one consumedAt, so fall back to insertion order.
+        orderBy: [asc(foodEntries.consumedAt), sql`rowid`],
       });
-
-      return entries;
     }),
 
   // Update entry (owner only).
@@ -648,57 +396,24 @@ export const foodRouter = router({
     .input(
       z.object({
         id: z.string(),
-        data: foodEntrySchema.partial(),
+        data: editableEntrySchema.partial(),
       })
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const entry = await ctx.prisma.foodEntry.findFirst({
-        where: { id: input.id, userId: ctx.user.id },
-      });
+      const entry = await findOwnEntry(ctx.user.id, input.id);
+      const changes = Object.fromEntries(
+        Object.entries(input.data).filter(([, value]) => value !== undefined)
+      ) as Partial<FoodEntry>;
+      if (Object.keys(changes).length === 0) return entry;
 
-      if (!entry) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Entry not found",
-        });
-      }
-
-      const calorieDiff = (input.data.calories ?? entry.calories) - entry.calories;
-      const proteinDiff = (input.data.protein ?? entry.protein ?? 0) - (entry.protein ?? 0);
-      const carbsDiff = (input.data.carbs ?? entry.carbs ?? 0) - (entry.carbs ?? 0);
-      const fatDiff = (input.data.fat ?? entry.fat ?? 0) - (entry.fat ?? 0);
-      const fiberDiff = (input.data.fiber ?? entry.fiber ?? 0) - (entry.fiber ?? 0);
-
-      const updated = await ctx.prisma.foodEntry.update({
-        where: { id: input.id },
-        data: input.data,
-      });
-
-      if (entry.dailyLogId) {
-        const updatedLog = await ctx.prisma.dailyLog.update({
-          where: { id: entry.dailyLogId },
-          data: {
-            totalCalories: { increment: calorieDiff },
-            totalProtein: { increment: proteinDiff },
-            totalCarbs: { increment: carbsDiff },
-            totalFat: { increment: fatDiff },
-            totalFiber: { increment: fiberDiff },
-          },
-        });
-
-        const goalProgress = updatedLog.calorieGoal > 0
-          ? updatedLog.totalCalories / updatedLog.calorieGoal
-          : 0;
-        const newGoalMet = goalProgress >= 0.9 && goalProgress <= 1.0;
-        if (updatedLog.goalMet !== newGoalMet) {
-          await ctx.prisma.dailyLog.update({
-            where: { id: entry.dailyLogId },
-            data: { goalMet: newGoalMet },
-          });
-        }
-      }
-
+      const updated = { ...entry, ...changes };
+      const update = ctx.db.update(foodEntries).set(changes).where(eq(foodEntries.id, entry.id));
+      await runBatch(
+        entry.dailyLogId
+          ? [update, addToDailyLog(entry.dailyLogId, nutritionDelta(entry, updated))]
+          : [update]
+      );
       return updated;
     }),
 
@@ -708,45 +423,13 @@ export const foodRouter = router({
     .input(z.object({ id: z.string() }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const entry = await ctx.prisma.foodEntry.findFirst({
-        where: { id: input.id, userId: ctx.user.id },
-      });
-
-      if (!entry) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Entry not found",
-        });
-      }
-
-      if (entry.dailyLogId) {
-        const updatedLog = await ctx.prisma.dailyLog.update({
-          where: { id: entry.dailyLogId },
-          data: {
-            totalCalories: { decrement: entry.calories },
-            totalProtein: { decrement: entry.protein ?? 0 },
-            totalCarbs: { decrement: entry.carbs ?? 0 },
-            totalFat: { decrement: entry.fat ?? 0 },
-            totalFiber: { decrement: entry.fiber ?? 0 },
-          },
-        });
-
-        const goalProgress = updatedLog.calorieGoal > 0
-          ? updatedLog.totalCalories / updatedLog.calorieGoal
-          : 0;
-        const newGoalMet = goalProgress >= 0.9 && goalProgress <= 1.0;
-        if (updatedLog.goalMet !== newGoalMet) {
-          await ctx.prisma.dailyLog.update({
-            where: { id: entry.dailyLogId },
-            data: { goalMet: newGoalMet },
-          });
-        }
-      }
-
-      await ctx.prisma.foodEntry.delete({
-        where: { id: input.id },
-      });
-
+      const entry = await findOwnEntry(ctx.user.id, input.id);
+      const remove = ctx.db.delete(foodEntries).where(eq(foodEntries.id, entry.id));
+      await runBatch(
+        entry.dailyLogId
+          ? [remove, addToDailyLog(entry.dailyLogId, nutritionDelta(entry, null))]
+          : [remove]
+      );
       return { success: true };
     }),
 
@@ -756,107 +439,12 @@ export const foodRouter = router({
     .input(z.void())
     .output(z.any())
     .query(async ({ ctx }) => {
-    const fourteenDaysAgo = new Date();
-    fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
-
-    // Get recent entries grouped by name+brand
-    const entries = await ctx.prisma.foodEntry.findMany({
-      where: {
-        userId: ctx.user.id,
-        consumedAt: { gte: fourteenDaysAgo },
-      },
-      orderBy: { consumedAt: "desc" },
-      select: {
-        name: true,
-        brand: true,
-        imageUrl: true,
-        barcode: true,
-        calories: true,
-        protein: true,
-        carbs: true,
-        fat: true,
-        fiber: true,
-        sugar: true,
-        sodium: true,
-        servingSize: true,
-        servingUnit: true,
-        consumedAt: true,
-        dataSource: true,
-        fatSecretId: true,
-        openFoodFactsId: true,
-        usdaFdcId: true,
-      },
-    });
-
-    // Get user's favorites for isFavorite flag
-    const favorites = await ctx.prisma.favoriteFood.findMany({
-      where: { userId: ctx.user.id },
-      select: { name: true, brand: true },
-    });
-    const favoriteSet = new Set(favorites.map((f) => `${f.name}|${f.brand ?? ""}`));
-
-    // Deduplicate by name+brand, keeping most recent
-    const seen = new Map<string, (typeof entries)[0]>();
-    for (const entry of entries) {
-      const key = `${entry.name}|${entry.brand ?? ""}`;
-      if (!seen.has(key)) {
-        seen.set(key, entry);
-      }
-    }
-
-    // Convert to QuickAccessFood format (limit to 15)
-    const recentFoods = Array.from(seen.values())
-      .slice(0, 15)
-      .map((entry) => {
-        const key = `${entry.name}|${entry.brand ?? ""}`;
-        const caloriesPer100g =
-          entry.servingSize > 0 ? (entry.calories / entry.servingSize) * 100 : entry.calories;
-        return {
-          id: entry.fatSecretId
-            ? `fs_${entry.fatSecretId}`
-            : entry.openFoodFactsId
-              ? `off_${entry.openFoodFactsId}`
-              : entry.usdaFdcId
-                ? `usda_${entry.usdaFdcId}`
-                : `manual_${entry.name}`,
-          dataSource: entry.dataSource,
-          fatSecretId: entry.fatSecretId,
-          barcode: entry.barcode,
-          fdcId: entry.usdaFdcId,
-          name: entry.name,
-          brand: entry.brand,
-          imageUrl: entry.imageUrl,
-          caloriesPer100g: Math.round(caloriesPer100g),
-          proteinPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.protein ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          carbsPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.carbs ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          fatPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.fat ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          fiberPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.fiber ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          sugarPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.sugar ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          sodiumPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.sodium ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          servingSize: entry.servingSize,
-          servingUnit: entry.servingUnit,
-          servingSizeText: `${entry.servingSize}${entry.servingUnit}`,
-          lastLoggedAt: entry.consumedAt.toISOString(),
-          isFavorite: favoriteSet.has(key),
-          defaultServingSize: entry.servingSize,
-          defaultServingUnit: entry.servingUnit,
-        };
-      });
-
-    return recentFoods;
-  }),
+      const { query, lastConsumed } = groupedFoods(ctx.user.id, 14);
+      const foods = await query.orderBy(desc(lastConsumed)).limit(QUICK_ACCESS_LIMIT);
+      return foods.map(({ entry, isFavorite }) =>
+        toQuickAccessFood(entry, { isFavorite: Boolean(isFavorite) })
+      );
+    }),
 
   // Get frequently logged foods (3+ times in last 30 days)
   getFrequentFoods: protectedProcedure
@@ -864,115 +452,18 @@ export const foodRouter = router({
     .input(z.void())
     .output(z.any())
     .query(async ({ ctx }) => {
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-    // Get entries from last 30 days
-    const entries = await ctx.prisma.foodEntry.findMany({
-      where: {
-        userId: ctx.user.id,
-        consumedAt: { gte: thirtyDaysAgo },
-      },
-      select: {
-        name: true,
-        brand: true,
-        imageUrl: true,
-        barcode: true,
-        calories: true,
-        protein: true,
-        carbs: true,
-        fat: true,
-        fiber: true,
-        sugar: true,
-        sodium: true,
-        servingSize: true,
-        servingUnit: true,
-        consumedAt: true,
-        dataSource: true,
-        fatSecretId: true,
-        openFoodFactsId: true,
-        usdaFdcId: true,
-      },
-    });
-
-    // Get user's favorites for isFavorite flag
-    const favorites = await ctx.prisma.favoriteFood.findMany({
-      where: { userId: ctx.user.id },
-      select: { name: true, brand: true },
-    });
-    const favoriteSet = new Set(favorites.map((f) => `${f.name}|${f.brand ?? ""}`));
-
-    // Count occurrences and keep most recent entry per food
-    const countMap = new Map<string, { count: number; entry: (typeof entries)[0] }>();
-    for (const entry of entries) {
-      const key = `${entry.name}|${entry.brand ?? ""}`;
-      const existing = countMap.get(key);
-      if (existing) {
-        existing.count++;
-        // Keep most recent
-        if (entry.consumedAt > existing.entry.consumedAt) {
-          existing.entry = entry;
-        }
-      } else {
-        countMap.set(key, { count: 1, entry });
-      }
-    }
-
-    // Filter to 3+ occurrences, sort by count desc
-    const frequentFoods = Array.from(countMap.entries())
-      .filter(([, data]) => data.count >= 3)
-      .sort((a, b) => b[1].count - a[1].count)
-      .slice(0, 15)
-      .map(([key, { count, entry }]) => {
-        const caloriesPer100g =
-          entry.servingSize > 0 ? (entry.calories / entry.servingSize) * 100 : entry.calories;
-        return {
-          id: entry.fatSecretId
-            ? `fs_${entry.fatSecretId}`
-            : entry.openFoodFactsId
-              ? `off_${entry.openFoodFactsId}`
-              : entry.usdaFdcId
-                ? `usda_${entry.usdaFdcId}`
-                : `manual_${entry.name}`,
-          dataSource: entry.dataSource,
-          fatSecretId: entry.fatSecretId,
-          barcode: entry.barcode,
-          fdcId: entry.usdaFdcId,
-          name: entry.name,
-          brand: entry.brand,
-          imageUrl: entry.imageUrl,
-          caloriesPer100g: Math.round(caloriesPer100g),
-          proteinPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.protein ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          carbsPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.carbs ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          fatPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.fat ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          fiberPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.fiber ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          sugarPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.sugar ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          sodiumPer100g: Math.round(
-            entry.servingSize > 0 ? ((entry.sodium ?? 0) / entry.servingSize) * 100 : 0
-          ),
-          servingSize: entry.servingSize,
-          servingUnit: entry.servingUnit,
-          servingSizeText: `${entry.servingSize}${entry.servingUnit}`,
-          lastLoggedAt: entry.consumedAt.toISOString(),
-          logCount: count,
-          isFavorite: favoriteSet.has(key),
-          defaultServingSize: entry.servingSize,
-          defaultServingUnit: entry.servingUnit,
-        };
-      });
-
-    return frequentFoods;
-  }),
+      const { query, timesLogged } = groupedFoods(ctx.user.id, 30);
+      const foods = await query
+        .having(gte(timesLogged, 3))
+        .orderBy(desc(timesLogged))
+        .limit(QUICK_ACCESS_LIMIT);
+      return foods.map((food) =>
+        toQuickAccessFood(food.entry, {
+          isFavorite: Boolean(food.isFavorite),
+          logCount: food.timesLogged,
+        })
+      );
+    }),
 
   // Get user's favorite foods
   getFavoriteFoods: protectedProcedure
@@ -980,41 +471,35 @@ export const foodRouter = router({
     .input(z.void())
     .output(z.any())
     .query(async ({ ctx }) => {
-    const favorites = await ctx.prisma.favoriteFood.findMany({
-      where: { userId: ctx.user.id },
-      orderBy: { createdAt: "desc" },
-    });
+      const favorites = await ctx.db.query.favoriteFoods.findMany({
+        where: eq(favoriteFoods.userId, ctx.user.id),
+        orderBy: desc(favoriteFoods.createdAt),
+      });
 
-    return favorites.map((fav) => ({
-      id: fav.fatSecretId
-        ? `fs_${fav.fatSecretId}`
-        : fav.openFoodFactsId
-          ? `off_${fav.openFoodFactsId}`
-          : fav.usdaFdcId
-            ? `usda_${fav.usdaFdcId}`
-            : `manual_${fav.name}`,
-      dataSource: fav.dataSource,
-      fatSecretId: fav.fatSecretId,
-      barcode: fav.barcode,
-      fdcId: fav.usdaFdcId,
-      name: fav.name,
-      brand: fav.brand,
-      imageUrl: fav.imageUrl,
-      caloriesPer100g: fav.caloriesPer100g,
-      proteinPer100g: fav.proteinPer100g,
-      carbsPer100g: fav.carbsPer100g,
-      fatPer100g: fav.fatPer100g,
-      fiberPer100g: fav.fiberPer100g,
-      sugarPer100g: fav.sugarPer100g,
-      sodiumPer100g: fav.sodiumPer100g,
-      servingSize: fav.defaultServingSize,
-      servingUnit: fav.defaultServingUnit,
-      servingSizeText: `${fav.defaultServingSize}${fav.defaultServingUnit}`,
-      isFavorite: true,
-      defaultServingSize: fav.defaultServingSize,
-      defaultServingUnit: fav.defaultServingUnit,
-    }));
-  }),
+      return favorites.map((fav) => ({
+        id: productId(fav),
+        dataSource: fav.dataSource,
+        fatSecretId: fav.fatSecretId,
+        barcode: fav.barcode,
+        fdcId: fav.usdaFdcId,
+        name: fav.name,
+        brand: fav.brand,
+        imageUrl: fav.imageUrl,
+        caloriesPer100g: fav.caloriesPer100g,
+        proteinPer100g: fav.proteinPer100g,
+        carbsPer100g: fav.carbsPer100g,
+        fatPer100g: fav.fatPer100g,
+        fiberPer100g: fav.fiberPer100g,
+        sugarPer100g: fav.sugarPer100g,
+        sodiumPer100g: fav.sodiumPer100g,
+        servingSize: fav.defaultServingSize,
+        servingUnit: fav.defaultServingUnit,
+        servingSizeText: `${fav.defaultServingSize}${fav.defaultServingUnit}`,
+        isFavorite: true,
+        defaultServingSize: fav.defaultServingSize,
+        defaultServingUnit: fav.defaultServingUnit,
+      }));
+    }),
 
   // Toggle favorite status for a food
   toggleFavorite: protectedProcedure
@@ -1032,7 +517,7 @@ export const foodRouter = router({
         fiberPer100g: z.number().default(0),
         sugarPer100g: z.number().default(0),
         sodiumPer100g: z.number().default(0),
-        dataSource: z.enum(["FATSECRET", "MANUAL", "OPEN_FOOD_FACTS", "USDA"]),
+        dataSource: z.enum(FOOD_DATA_SOURCES),
         fatSecretId: z.string().nullable().optional(),
         openFoodFactsId: z.string().nullable().optional(),
         usdaFdcId: z.number().nullable().optional(),
@@ -1042,49 +527,22 @@ export const foodRouter = router({
     )
     .output(z.object({ isFavorite: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      // Check if already favorited
-      const existing = await ctx.prisma.favoriteFood.findUnique({
-        where: {
-          userId_name_brand: {
-            userId: ctx.user.id,
-            name: input.name,
-            brand: input.brand ?? "",
-          },
-        },
-      });
+      const removed = await ctx.db
+        .delete(favoriteFoods)
+        .where(
+          and(
+            eq(favoriteFoods.userId, ctx.user.id),
+            eq(favoriteFoods.name, input.name),
+            sql`coalesce(${favoriteFoods.brand}, '') = ${input.brand ?? ""}`
+          )
+        );
+      if (removed.meta.changes > 0) return { isFavorite: false };
 
-      if (existing) {
-        // Remove from favorites
-        await ctx.prisma.favoriteFood.delete({
-          where: { id: existing.id },
-        });
-        return { isFavorite: false };
-      } else {
-        // Add to favorites
-        await ctx.prisma.favoriteFood.create({
-          data: {
-            userId: ctx.user.id,
-            name: input.name,
-            brand: input.brand,
-            imageUrl: input.imageUrl,
-            barcode: input.barcode,
-            caloriesPer100g: input.caloriesPer100g,
-            proteinPer100g: input.proteinPer100g,
-            carbsPer100g: input.carbsPer100g,
-            fatPer100g: input.fatPer100g,
-            fiberPer100g: input.fiberPer100g,
-            sugarPer100g: input.sugarPer100g,
-            sodiumPer100g: input.sodiumPer100g,
-            dataSource: input.dataSource,
-            fatSecretId: input.fatSecretId,
-            openFoodFactsId: input.openFoodFactsId,
-            usdaFdcId: input.usdaFdcId,
-            defaultServingSize: input.defaultServingSize,
-            defaultServingUnit: input.defaultServingUnit,
-          },
-        });
-        return { isFavorite: true };
-      }
+      await ctx.db
+        .insert(favoriteFoods)
+        .values({ userId: ctx.user.id, ...input })
+        .onConflictDoNothing();
+      return { isFavorite: true };
     }),
 
   // Clear search cache for debugging
@@ -1096,23 +554,9 @@ export const foodRouter = router({
       })
     )
     .output(z.object({ cleared: z.number(), query: z.string().nullable() }))
-    .mutation(async ({ ctx, input }) => {
-      if (input.query) {
-        // Clear specific query cache
-        const queryHash = hashQuery(input.query);
-        try {
-          await ctx.prisma.searchCache.delete({
-            where: { queryHash },
-          });
-          return { cleared: 1, query: input.query };
-        } catch {
-          // Entry not found, that's okay
-          return { cleared: 0, query: input.query };
-        }
-      } else {
-        // Clear all expired entries
-        const count = await cleanupExpiredCache();
-        return { cleared: count, query: null };
-      }
-    }),
+    .mutation(async ({ input: { query } }) =>
+      query
+        ? { cleared: await clearCachedResults(query), query }
+        : { cleared: await cleanupExpiredCache(), query: null }
+    ),
 });

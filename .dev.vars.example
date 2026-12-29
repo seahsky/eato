@@ -1,0 +1,45 @@
+# Settings for `npm run dev`. Copy to .dev.vars and fill in.
+# In production, set the same names in the Cloudflare dashboard:
+# Workers & Pages > eato > Settings > Variables and secrets.
+
+# Clerk. CLERK_JWT_KEY is the "JWKS public key" (PEM) on the API keys page. With it,
+# sign-ins are checked without a network request. Write line breaks as \n.
+CLERK_PUBLISHABLE_KEY="pk_test_..."
+CLERK_SECRET_KEY="sk_test_..."
+CLERK_JWT_KEY="-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+# Signing secret of the webhook endpoint https://<host>/api/webhooks/clerk
+CLERK_WEBHOOK_SECRET="whsec_..."
+
+# Shared key the app sends as x-api-key. Without it, every app request gets a 401.
+# Generate with: openssl rand -base64 32
+# The same value goes into ios/Config/Local.xcconfig as API_KEY.
+MOBILE_API_KEY="your_mobile_api_key_here"
+
+# Claude connector: the exact public URL people paste into Claude, including /mcp.
+# Clerk access tokens are only accepted when their audience equals this URL.
+# Production has it in wrangler.jsonc. Set it here only to test the connector locally.
+# MCP_RESOURCE_URL="https://your-tunnel.example/mcp"
+
+# FatSecret Platform API (food database): https://platform.fatsecret.com/
+# Workers have no fixed IP address, so allow 0.0.0.0/0 in FatSecret's IP restrictions.
+FATSECRET_CLIENT_ID="your_client_id_here"
+FATSECRET_CLIENT_SECRET="your_client_secret_here"
+
+# Google Cloud Translation API (non-English food search)
+GOOGLE_TRANSLATE_API_KEY="your_google_translate_api_key_here"
+
+# OpenAI API (food photo recognition)
+OPENAI_API_KEY="your_openai_api_key_here"
+
+# Cloudflare R2 (food and circle photos)
+R2_ACCOUNT_ID="your_account_id"
+R2_ACCESS_KEY_ID="your_access_key_id"
+R2_SECRET_ACCESS_KEY="your_secret_access_key"
+R2_BUCKET_NAME="your_bucket_name"
+R2_PUBLIC_URL="https://your-public-bucket-url"
+
+# Apple push notifications. Pushes are off until all four are set. See docs/apn-setup.md.
+# APN_KEY_ID="XXXXXXXXXX"
+# APN_TEAM_ID="YYYYYYYYYY"
+# APN_BUNDLE_ID="com.eato.app"
+# APN_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"

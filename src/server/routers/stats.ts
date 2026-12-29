@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { router, protectedProcedure } from "../trpc";
+import { router, protectedProcedure, type ProtectedContext } from "../trpc";
 import { startOfDay, endOfDay, subDays, format } from "date-fns";
 import {
   getFlameSize,
@@ -18,9 +18,24 @@ import {
   type WeekStartDay,
   type WeeklyBudgetStatus,
 } from "@/lib/weekly-budget";
-import { typedAnyOutput } from "@/lib/openapi-helpers";
+import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
+import { dailyLogs, foodEntries, profiles, users } from "@/db/schema";
+import { isoDateSchema, typedAnyOutput } from "@/lib/openapi-helpers";
+import { dayStart } from "../services/foodLogger";
 
-// Output schemas for OpenAPI
+const profileQuery = (ctx: ProtectedContext) =>
+  ctx.db.query.profiles.findFirst({ where: eq(profiles.userId, ctx.user.id) });
+
+const logsBetween = (ctx: ProtectedContext, start: Date, end: Date) =>
+  ctx.db.query.dailyLogs.findMany({
+    where: and(
+      eq(dailyLogs.userId, ctx.user.id),
+      gte(dailyLogs.date, start),
+      lte(dailyLogs.date, end)
+    ),
+    orderBy: asc(dailyLogs.date),
+  });
+
 const dailySummaryOutputSchema = z.object({
   date: z.date(),
   totalCalories: z.number(),
@@ -38,32 +53,23 @@ export const statsRouter = router({
   // Get daily summary
   getDailySummary: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/stats/daily" } })
-    .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format") }))
+    .input(z.object({ date: isoDateSchema }))
     .output(dailySummaryOutputSchema)
     .query(async ({ ctx, input }) => {
-      // Parse YYYY-MM-DD as UTC midnight for consistent date handling across timezones
-      const dayStart = new Date(input.date + "T00:00:00.000Z");
-
-      const dailyLog = await ctx.prisma.dailyLog.findUnique({
-        where: {
-          userId_date: {
-            userId: ctx.user.id,
-            date: dayStart,
+      const day = dayStart(input.date);
+      const [dailyLog, profile] = await Promise.all([
+        ctx.db.query.dailyLogs.findFirst({
+          where: and(eq(dailyLogs.userId, ctx.user.id), eq(dailyLogs.date, day)),
+          with: {
+            // Entries of a day share one consumedAt, so fall back to insertion order.
+            entries: { orderBy: [asc(foodEntries.consumedAt), sql`rowid`] },
           },
-        },
-        include: {
-          entries: {
-            orderBy: { consumedAt: "asc" },
-          },
-        },
-      });
-
-      const profile = await ctx.prisma.profile.findUnique({
-        where: { userId: ctx.user.id },
-      });
+        }),
+        profileQuery(ctx),
+      ]);
 
       return {
-        date: dayStart,
+        date: day,
         totalCalories: dailyLog?.totalCalories ?? 0,
         totalProtein: dailyLog?.totalProtein ?? 0,
         totalCarbs: dailyLog?.totalCarbs ?? 0,
@@ -81,7 +87,7 @@ export const statsRouter = router({
     .meta({ openapi: { method: "GET", path: "/stats/weekly" } })
     .input(
       z.object({
-        endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format").optional(),
+        endDate: isoDateSchema.optional(),
       })
     )
     .output(
@@ -104,27 +110,15 @@ export const statsRouter = router({
     .query(async ({ ctx, input }) => {
       // If no date provided, use today's date in a timezone-safe way
       const endDateStr = input.endDate ?? new Date().toISOString().split("T")[0];
-      const endDate = new Date(endDateStr + "T00:00:00.000Z");
-      const startDate = subDays(endDate, 6);
-
-      const dailyLogs = await ctx.prisma.dailyLog.findMany({
-        where: {
-          userId: ctx.user.id,
-          date: {
-            gte: startDate,
-            lte: endOfDay(endDate),
-          },
-        },
-        orderBy: { date: "asc" },
-      });
-
-      const profile = await ctx.prisma.profile.findUnique({
-        where: { userId: ctx.user.id },
-      });
+      const endDate = dayStart(endDateStr);
+      const [logs, profile] = await Promise.all([
+        logsBetween(ctx, subDays(endDate, 6), endDate),
+        profileQuery(ctx),
+      ]);
 
       // Create a map for quick lookup
       const logsByDate = new Map(
-        dailyLogs.map((log) => [log.date.toISOString().split("T")[0], log])
+        logs.map((log) => [log.date.toISOString().split("T")[0], log])
       );
 
       // Generate all 7 days
@@ -169,20 +163,16 @@ export const statsRouter = router({
     .meta({ openapi: { method: "GET", path: "/stats/weekly-budget" } })
     .input(
       z.object({
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format").optional(),
+        date: isoDateSchema.optional(),
       })
     )
     .output(typedAnyOutput<WeeklyBudgetStatus>())
     .query(async ({ ctx, input }) => {
       // Parse date or use today
       const targetDateStr = input.date ?? new Date().toISOString().split("T")[0];
-      const targetDate = new Date(targetDateStr + "T00:00:00.000Z");
+      const targetDate = dayStart(targetDateStr);
 
-      // Get user's profile
-      const profile = await ctx.prisma.profile.findUnique({
-        where: { userId: ctx.user.id },
-      });
-
+      const profile = await profileQuery(ctx);
       const dailyGoal = profile?.calorieGoal ?? 2000;
       const weekStartDay = (profile?.weekStartDay ?? 0) as WeekStartDay;
       const weeklyCalorieBudget = profile?.weeklyCalorieBudget ?? null;
@@ -191,15 +181,7 @@ export const statsRouter = router({
       const { start, end } = getWeekBounds(targetDate, weekStartDay);
 
       // Fetch all DailyLogs for the week
-      const weekLogs = await ctx.prisma.dailyLog.findMany({
-        where: {
-          userId: ctx.user.id,
-          date: {
-            gte: start,
-            lte: endOfDay(end),
-          },
-        },
-      });
+      const weekLogs = await logsBetween(ctx, start, end);
 
       // Get today's data
       const todayKey = format(targetDate, "yyyy-MM-dd");
@@ -231,41 +213,7 @@ export const statsRouter = router({
     .meta({ openapi: { method: "GET", path: "/stats/streak" } })
     .input(z.void())
     .output(z.any())
-    .query(async ({ ctx }) => {
-    const user = await ctx.prisma.user.findUnique({
-      where: { id: ctx.user.id },
-      select: {
-        currentStreak: true,
-        longestStreak: true,
-        goalStreak: true,
-        longestGoalStreak: true,
-        lastLogDate: true,
-        streakFreezes: true,
-        weeklyStreak: true,
-        longestWeeklyStreak: true,
-        currentWeekDays: true,
-      },
-    });
-
-    if (!user) {
-      return {
-        currentStreak: 0,
-        longestStreak: 0,
-        goalStreak: 0,
-        longestGoalStreak: 0,
-        streakFreezes: 0,
-        flameSize: "none" as const,
-        nextMilestone: 7,
-        milestoneProgress: 0,
-        streakAtRisk: false,
-        weeklyStreak: 0,
-        longestWeeklyStreak: 0,
-        currentWeekDays: 0,
-        weeklyProgress: 0,
-        nextWeeklyMilestone: 4,
-      };
-    }
-
+    .query(({ ctx: { user } }) => {
     return {
       currentStreak: user.currentStreak,
       longestStreak: user.longestStreak,
@@ -297,21 +245,7 @@ export const statsRouter = router({
     }))
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const user = await ctx.prisma.user.findUnique({
-        where: { id: ctx.user.id },
-        select: {
-          restDayDates: true,
-          restDaysRemaining: true,
-          lastRestDayReset: true,
-        },
-      });
-
-      if (!user) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "User not found",
-        });
-      }
+      const { user } = ctx;
 
       // Check if monthly reset needed
       const needsReset = shouldResetRestDays(user.lastRestDayReset);
@@ -356,16 +290,14 @@ export const statsRouter = router({
       }
 
       // Add rest day
-      await ctx.prisma.user.update({
-        where: { id: ctx.user.id },
-        data: {
-          restDayDates: {
-            push: restDate,
-          },
+      await ctx.db
+        .update(users)
+        .set({
+          restDayDates: [...user.restDayDates, restDate],
           restDaysRemaining: restDaysRemaining - 1,
           ...(needsReset && { lastRestDayReset }),
-        },
-      });
+        })
+        .where(eq(users.id, user.id));
 
       return {
         success: true,
@@ -382,33 +314,19 @@ export const statsRouter = router({
     }))
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const user = await ctx.prisma.user.findUnique({
-        where: { id: ctx.user.id },
-        select: {
-          restDayDates: true,
-          restDaysRemaining: true,
-        },
-      });
-
-      if (!user) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "User not found",
-        });
-      }
-
+      const { user } = ctx;
       const restDate = startOfDay(new Date(input.date));
       const updatedRestDays = user.restDayDates.filter(
         (date) => startOfDay(date).toISOString() !== restDate.toISOString()
       );
 
-      await ctx.prisma.user.update({
-        where: { id: ctx.user.id },
-        data: {
+      await ctx.db
+        .update(users)
+        .set({
           restDayDates: updatedRestDays,
           restDaysRemaining: user.restDaysRemaining + 1,
-        },
-      });
+        })
+        .where(eq(users.id, user.id));
 
       return { success: true };
     }),
@@ -418,24 +336,7 @@ export const statsRouter = router({
     .meta({ openapi: { method: "GET", path: "/stats/rest-days" } })
     .input(z.void())
     .output(z.any())
-    .query(async ({ ctx }) => {
-    const user = await ctx.prisma.user.findUnique({
-      where: { id: ctx.user.id },
-      select: {
-        restDayDates: true,
-        restDaysRemaining: true,
-        lastRestDayReset: true,
-      },
-    });
-
-    if (!user) {
-      return {
-        restDayDates: [],
-        restDaysRemaining: 6,
-        needsReset: false,
-      };
-    }
-
+    .query(({ ctx: { user } }) => {
     const needsReset = shouldResetRestDays(user.lastRestDayReset);
 
     return {

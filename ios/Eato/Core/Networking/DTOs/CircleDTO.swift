@@ -118,7 +118,6 @@ struct MealMomentDTO: Decodable, Sendable, Hashable, Identifiable {
     let label: String
     let firedAt: Date
     let closesAt: Date
-    let gridImageUrl: String?
     let triggeredByUserId: String?
     let entries: [MomentEntrySlotDTO]
 }
@@ -128,13 +127,13 @@ struct MomentFeedResponse: Decodable, Sendable, Equatable {
     let nextCursor: String?
 }
 
-struct DayCardDTO: Decodable, Sendable, Equatable, Identifiable {
-    let id: String
+/// Everything a circle logged on one day. `DayCardView` draws the card from it.
+struct DayCardDTO: Decodable, Sendable, Equatable {
     let circleId: String
-    let date: Date
-    let imageUrl: String
-    let momentIds: [String]
-    let generatedAt: Date
+    let name: String
+    let emoji: String
+    let date: String          // "YYYY-MM-DD" in the circle's time zone
+    let moments: [MealMomentDTO]
 }
 
 // MARK: - Submit moment

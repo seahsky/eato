@@ -1,6 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
-import { isClerkAuthInfo } from "@clerk/mcp-tools/next";
+import { isClerkAuthInfo } from "@clerk/mcp-tools/fetch";
 import { z } from "zod";
 import { calculateTotalIngredientWeight } from "@/lib/recipe-calculator";
 import { createContextForClerkUser } from "@/server/context";

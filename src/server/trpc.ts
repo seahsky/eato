@@ -5,6 +5,8 @@ import { type Context } from "./context";
 
 const t = initTRPC.context<Context>().meta<OpenApiMeta>().create({
   transformer: superjson,
+  // Keeps stack traces out of responses wherever this runs.
+  isDev: false,
 });
 
 export const router = t.router;
@@ -19,7 +21,9 @@ export const protectedProcedure = t.procedure.use(({ ctx, next }) => {
   return next({
     ctx: {
       userId: ctx.userId,
-      user: ctx.dbUser, // Database user with all relations
+      user: ctx.dbUser,
     },
   });
 });
+
+export type ProtectedContext = Context & { user: NonNullable<Context["dbUser"]> };

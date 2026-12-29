@@ -1,10 +1,37 @@
+import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
+import { db } from "@/db";
+import { notificationSettings, nudges, pushSubscriptions, users } from "@/db/schema";
 import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
 import { sendNudgeNotification } from "@/lib/notifications/triggers";
+import { areFriends } from "../services/friendships";
 
 // 4 hours in milliseconds
 const NUDGE_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+
+const DEFAULT_SETTINGS = {
+  friendFoodLogged: true,
+  friendGoalReached: true,
+  friendAdded: true,
+  receiveNudges: true,
+  circleMealMomentEnabled: true,
+  circleAdhocCallsEnabled: true,
+  timezone: "UTC",
+};
+
+async function lastNudge(fromUserId: string, toUserId: string) {
+  const nudge = await db.query.nudges.findFirst({
+    where: and(eq(nudges.fromUserId, fromUserId), eq(nudges.toUserId, toUserId)),
+    orderBy: desc(nudges.createdAt),
+  });
+  if (!nudge) return null;
+  const cooldownRemainingMs = Math.max(
+    0,
+    NUDGE_COOLDOWN_MS - (Date.now() - nudge.createdAt.getTime())
+  );
+  return { sentAt: nudge.createdAt, canSendNudge: cooldownRemainingMs === 0, cooldownRemainingMs };
+}
 
 export const notificationRouter = router({
   // Register an iOS device's APNs token, identified by the stable deviceId.
@@ -18,41 +45,22 @@ export const notificationRouter = router({
       })
     )
     .output(z.object({ success: z.boolean(), id: z.string() }))
-    .mutation(async ({ ctx, input }) => {
-      // Upsert by (userId, deviceId). A device can rotate its token and
-      // the stable deviceId keeps us from accumulating zombies.
-      const existing = await ctx.prisma.pushSubscription.findFirst({
-        where: {
-          userId: ctx.user.id,
-          platform: "ios",
-          deviceId: input.deviceId,
-        },
-      });
-
-      const subscription = existing
-        ? await ctx.prisma.pushSubscription.update({
-            where: { id: existing.id },
-            data: {
-              apnToken: input.apnToken,
-              appVersion: input.appVersion,
-            },
+    .mutation(async ({ ctx, input: { deviceId, apnToken, appVersion } }) => {
+      const [[subscription]] = await ctx.db.batch([
+        // Tokens rotate. Keying on the device keeps old ones from piling up.
+        ctx.db
+          .insert(pushSubscriptions)
+          .values({ userId: ctx.user.id, deviceId, apnToken, appVersion })
+          .onConflictDoUpdate({
+            target: [pushSubscriptions.userId, pushSubscriptions.deviceId],
+            set: { apnToken, appVersion },
           })
-        : await ctx.prisma.pushSubscription.create({
-            data: {
-              userId: ctx.user.id,
-              platform: "ios",
-              deviceId: input.deviceId,
-              apnToken: input.apnToken,
-              appVersion: input.appVersion,
-            },
-          });
-
-      await ctx.prisma.notificationSettings.upsert({
-        where: { userId: ctx.user.id },
-        update: {},
-        create: { userId: ctx.user.id },
-      });
-
+          .returning({ id: pushSubscriptions.id }),
+        ctx.db
+          .insert(notificationSettings)
+          .values({ userId: ctx.user.id })
+          .onConflictDoNothing(),
+      ]);
       return { success: true, id: subscription.id };
     }),
 
@@ -62,13 +70,14 @@ export const notificationRouter = router({
     .input(z.object({ deviceId: z.string().min(1) }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      await ctx.prisma.pushSubscription.deleteMany({
-        where: {
-          userId: ctx.user.id,
-          platform: "ios",
-          deviceId: input.deviceId,
-        },
-      });
+      await ctx.db
+        .delete(pushSubscriptions)
+        .where(
+          and(
+            eq(pushSubscriptions.userId, ctx.user.id),
+            eq(pushSubscriptions.deviceId, input.deviceId)
+          )
+        );
       return { success: true };
     }),
 
@@ -78,24 +87,17 @@ export const notificationRouter = router({
     .input(z.object({ subscriptionId: z.string() }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const subscription = await ctx.prisma.pushSubscription.findFirst({
-        where: {
-          id: input.subscriptionId,
-          userId: ctx.user.id,
-        },
-      });
-
-      if (!subscription) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Subscription not found",
-        });
+      const { meta } = await ctx.db
+        .delete(pushSubscriptions)
+        .where(
+          and(
+            eq(pushSubscriptions.id, input.subscriptionId),
+            eq(pushSubscriptions.userId, ctx.user.id)
+          )
+        );
+      if (meta.changes === 0) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Subscription not found" });
       }
-
-      await ctx.prisma.pushSubscription.delete({
-        where: { id: input.subscriptionId },
-      });
-
       return { success: true };
     }),
 
@@ -105,33 +107,12 @@ export const notificationRouter = router({
     .input(z.void())
     .output(z.any())
     .query(async ({ ctx }) => {
-    const settings = await ctx.prisma.notificationSettings.findUnique({
-      where: { userId: ctx.user.id },
-    });
-
-    // Return defaults if no settings exist
-    if (!settings) {
-      return {
-        friendFoodLogged: true,
-        friendGoalReached: true,
-        friendAdded: true,
-        receiveNudges: true,
-        circleMealMomentEnabled: true,
-        circleAdhocCallsEnabled: true,
-        timezone: "UTC",
-      };
-    }
-
-    return {
-      friendFoodLogged: settings.friendFoodLogged,
-      friendGoalReached: settings.friendGoalReached,
-      friendAdded: settings.friendAdded,
-      receiveNudges: settings.receiveNudges,
-      circleMealMomentEnabled: settings.circleMealMomentEnabled,
-      circleAdhocCallsEnabled: settings.circleAdhocCallsEnabled,
-      timezone: settings.timezone,
-    };
-  }),
+      const settings = await ctx.db.query.notificationSettings.findFirst({
+        where: eq(notificationSettings.userId, ctx.user.id),
+        columns: { id: false, userId: false, createdAt: false, updatedAt: false },
+      });
+      return settings ?? DEFAULT_SETTINGS;
+    }),
 
   // Update notification settings
   updateSettings: protectedProcedure
@@ -149,15 +130,14 @@ export const notificationRouter = router({
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const settings = await ctx.prisma.notificationSettings.upsert({
-        where: { userId: ctx.user.id },
-        update: input,
-        create: {
-          userId: ctx.user.id,
-          ...input,
-        },
-      });
-
+      const [settings] = await ctx.db
+        .insert(notificationSettings)
+        .values({ userId: ctx.user.id, ...input })
+        .onConflictDoUpdate({
+          target: notificationSettings.userId,
+          set: { ...input, updatedAt: new Date() },
+        })
+        .returning();
       return settings;
     }),
 
@@ -166,20 +146,13 @@ export const notificationRouter = router({
     .meta({ openapi: { method: "GET", path: "/notifications/subscriptions" } })
     .input(z.void())
     .output(z.any())
-    .query(async ({ ctx }) => {
-    const subscriptions = await ctx.prisma.pushSubscription.findMany({
-      where: { userId: ctx.user.id, platform: "ios" },
-      select: {
-        id: true,
-        deviceId: true,
-        appVersion: true,
-        createdAt: true,
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    return subscriptions;
-  }),
+    .query(({ ctx }) =>
+      ctx.db.query.pushSubscriptions.findMany({
+        where: eq(pushSubscriptions.userId, ctx.user.id),
+        columns: { id: true, deviceId: true, appVersion: true, createdAt: true },
+        orderBy: desc(pushSubscriptions.createdAt),
+      })
+    ),
 
   // Send nudge to a friend (must be accepted friends).
   sendNudge: protectedProcedure
@@ -192,74 +165,36 @@ export const notificationRouter = router({
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const [userAId, userBId] =
-        ctx.user.id < input.friendId
-          ? [ctx.user.id, input.friendId]
-          : [input.friendId, ctx.user.id];
-
-      const friendship = await ctx.prisma.friendship.findUnique({
-        where: { userAId_userBId: { userAId, userBId } },
-      });
-
-      if (!friendship || friendship.status !== "ACCEPTED") {
+      if (!(await areFriends(ctx.user.id, input.friendId))) {
         throw new TRPCError({
           code: "FORBIDDEN",
           message: "You can only nudge accepted friends",
         });
       }
-
-      const friend = await ctx.prisma.user.findUnique({
-        where: { id: input.friendId },
-        select: { id: true, name: true },
+      const friend = await ctx.db.query.users.findFirst({
+        where: eq(users.id, input.friendId),
+        columns: { id: true, name: true },
       });
+      if (!friend) throw new TRPCError({ code: "NOT_FOUND", message: "Friend not found" });
 
-      if (!friend) {
+      const last = await lastNudge(ctx.user.id, friend.id);
+      if (last && !last.canSendNudge) {
+        const hours = Math.ceil(last.cooldownRemainingMs / (60 * 60 * 1000));
         throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Friend not found",
+          code: "TOO_MANY_REQUESTS",
+          message: `Please wait ${hours} more hour${hours > 1 ? "s" : ""} before sending another nudge`,
         });
       }
 
-      // Cooldown check - last nudge from this user to this friend.
-      const lastNudge = await ctx.prisma.nudge.findFirst({
-        where: {
-          fromUserId: ctx.user.id,
-          toUserId: friend.id,
-        },
-        orderBy: { createdAt: "desc" },
-      });
-
-      if (lastNudge) {
-        const timeSinceLastNudge = Date.now() - lastNudge.createdAt.getTime();
-        if (timeSinceLastNudge < NUDGE_COOLDOWN_MS) {
-          const remainingMs = NUDGE_COOLDOWN_MS - timeSinceLastNudge;
-          const remainingHours = Math.ceil(remainingMs / (60 * 60 * 1000));
-          throw new TRPCError({
-            code: "TOO_MANY_REQUESTS",
-            message: `Please wait ${remainingHours} more hour${remainingHours > 1 ? "s" : ""} before sending another nudge`,
-          });
-        }
-      }
-
-      await ctx.prisma.nudge.create({
-        data: {
-          fromUserId: ctx.user.id,
-          toUserId: friend.id,
-          message: input.message,
-        },
-      });
-
-      const sent = await sendNudgeNotification(
+      await ctx.db
+        .insert(nudges)
+        .values({ fromUserId: ctx.user.id, toUserId: friend.id, message: input.message });
+      const delivered = await sendNudgeNotification(
         friend.id,
         ctx.user.name || "A friend",
         input.message
       );
-
-      return {
-        success: true,
-        delivered: sent,
-        friendName: friend.name,
-      };
+      return { success: true, delivered, friendName: friend.name };
     }),
 
   // Get last nudge sent to a specific friend (for cooldown display).
@@ -267,35 +202,7 @@ export const notificationRouter = router({
     .meta({ openapi: { method: "GET", path: "/notifications/nudge/last" } })
     .input(z.object({ friendId: z.string() }))
     .output(z.any())
-    .query(async ({ ctx, input }) => {
-      const lastNudge = await ctx.prisma.nudge.findFirst({
-        where: {
-          fromUserId: ctx.user.id,
-          toUserId: input.friendId,
-        },
-        orderBy: { createdAt: "desc" },
-        select: {
-          createdAt: true,
-          message: true,
-        },
-      });
-
-      if (!lastNudge) {
-        return null;
-      }
-
-      const timeSinceLastNudge = Date.now() - lastNudge.createdAt.getTime();
-      const canSendNudge = timeSinceLastNudge >= NUDGE_COOLDOWN_MS;
-      const cooldownRemainingMs = canSendNudge
-        ? 0
-        : NUDGE_COOLDOWN_MS - timeSinceLastNudge;
-
-      return {
-        sentAt: lastNudge.createdAt,
-        canSendNudge,
-        cooldownRemainingMs,
-      };
-    }),
+    .query(({ ctx, input }) => lastNudge(ctx.user.id, input.friendId)),
 
   // Check if user has any registered iOS device
   hasSubscription: protectedProcedure
@@ -303,9 +210,7 @@ export const notificationRouter = router({
     .input(z.void())
     .output(z.boolean())
     .query(async ({ ctx }) => {
-    const count = await ctx.prisma.pushSubscription.count({
-      where: { userId: ctx.user.id, platform: "ios" },
-    });
-    return count > 0;
-  }),
+      const mine = eq(pushSubscriptions.userId, ctx.user.id);
+      return (await ctx.db.$count(pushSubscriptions, mine)) > 0;
+    }),
 });

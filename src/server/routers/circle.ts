@@ -1,44 +1,40 @@
-import { z } from "zod";
-import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
+import { and, asc, desc, eq, gte } from "drizzle-orm";
+import { z } from "zod";
+import { db, insertMany, runBatch } from "@/db";
+import { newId } from "@/db/id";
+import { circleMembers, circles, circleSchedules, mealMoments } from "@/db/schema";
+import { router, protectedProcedure } from "../trpc";
+import {
+  fireMealMoment,
+  isMember,
+  requireCircleMembership,
+  requireCircleOwner,
+  toFeedItem,
+  withEntries,
+} from "../services/circles";
+import { areFriends } from "../services/friendships";
 
 const MAX_CIRCLE_MEMBERS = 8;
 // Ad-hoc moment cooldown: 1/hour/circle/user.
 const ADHOC_MOMENT_COOLDOWN_MS = 60 * 60 * 1000;
 
-// Order a pair of user IDs for the Friendship @@unique([userAId, userBId]).
-function orderedPair(a: string, b: string): [string, string] {
-  return a < b ? [a, b] : [b, a];
-}
-
-// Verify the caller is a member of the circle and return the circle row
-// with members. Throws FORBIDDEN if not a member, NOT_FOUND if missing.
-async function requireCircleMembership(
-  prisma: import("@prisma/client").PrismaClient,
-  circleId: string,
-  userId: string
-) {
-  const circle = await prisma.circle.findUnique({
-    where: { id: circleId },
-    include: {
-      members: { include: { user: { select: { id: true, name: true, email: true } } } },
-      schedules: { where: { enabled: true } },
-    },
-  });
-  if (!circle) {
-    throw new TRPCError({ code: "NOT_FOUND", message: "Circle not found" });
-  }
-  const me = circle.members.find((m) => m.userId === userId);
-  if (!me) {
-    throw new TRPCError({ code: "FORBIDDEN", message: "Not a member of this circle" });
-  }
-  return { circle, me };
-}
-
 // Validate "HH:MM" 24-hour local time string.
 const localTimeSchema = z
   .string()
   .regex(/^([01]\d|2[0-3]):[0-5]\d$/, "localTime must be HH:MM (24h)");
+
+const timezoneSchema = z
+  .string()
+  .max(64)
+  .refine((timezone) => {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Not a valid time zone");
 
 const scheduleInputSchema = z.object({
   label: z.string().min(1).max(40),
@@ -46,6 +42,24 @@ const scheduleInputSchema = z.object({
   // 1..127 bitmask (bit 0 = Sun ... bit 6 = Sat). 0 disables every day.
   daysOfWeek: z.number().int().min(0).max(127).default(127),
 });
+
+/** The user's circles as list items, or only the one asked for. */
+async function listCircles(userId: string, circleId?: string) {
+  const memberships = await db.query.circleMembers.findMany({
+    where: circleId ? isMember(circleId, userId) : eq(circleMembers.userId, userId),
+    with: { circle: { with: { members: { columns: { id: true } } } } },
+    orderBy: desc(circleMembers.joinedAt),
+  });
+  return memberships.map(({ circle, role, joinedAt }) => ({
+    id: circle.id,
+    name: circle.name,
+    emoji: circle.emoji,
+    timezone: circle.timezone,
+    memberCount: circle.members.length,
+    role,
+    joinedAt,
+  }));
+}
 
 export const circleRouter = router({
   // Create a circle. The caller becomes the OWNER and first member.
@@ -55,23 +69,17 @@ export const circleRouter = router({
       z.object({
         name: z.string().min(1).max(40),
         emoji: z.string().max(8).default("🍽️"),
-        timezone: z.string().min(1).max(64).default("UTC"),
+        timezone: timezoneSchema.default("UTC"),
       })
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const circle = await ctx.prisma.circle.create({
-        data: {
-          name: input.name,
-          emoji: input.emoji,
-          timezone: input.timezone,
-          createdById: ctx.user.id,
-          members: {
-            create: { userId: ctx.user.id, role: "OWNER" },
-          },
-        },
-        include: { members: true },
-      });
+      const circleId = newId();
+      await ctx.db.batch([
+        ctx.db.insert(circles).values({ id: circleId, createdById: ctx.user.id, ...input }),
+        ctx.db.insert(circleMembers).values({ circleId, userId: ctx.user.id, role: "OWNER" }),
+      ]);
+      const [circle] = await listCircles(ctx.user.id, circleId);
       return circle;
     }),
 
@@ -80,28 +88,7 @@ export const circleRouter = router({
     .meta({ openapi: { method: "GET", path: "/circles" } })
     .input(z.void())
     .output(z.any())
-    .query(async ({ ctx }) => {
-      const memberships = await ctx.prisma.circleMember.findMany({
-        where: { userId: ctx.user.id },
-        include: {
-          circle: {
-            include: {
-              members: { select: { userId: true, role: true } },
-            },
-          },
-        },
-        orderBy: { joinedAt: "desc" },
-      });
-      return memberships.map((m) => ({
-        id: m.circle.id,
-        name: m.circle.name,
-        emoji: m.circle.emoji,
-        timezone: m.circle.timezone,
-        memberCount: m.circle.members.length,
-        role: m.role,
-        joinedAt: m.joinedAt,
-      }));
-    }),
+    .query(({ ctx }) => listCircles(ctx.user.id)),
 
   // Get a single circle with members + active schedules.
   // Caller must be a member.
@@ -110,11 +97,7 @@ export const circleRouter = router({
     .input(z.object({ circleId: z.string() }))
     .output(z.any())
     .query(async ({ ctx, input }) => {
-      const { circle, me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
+      const { circle, me } = await requireCircleMembership(input.circleId, ctx.user.id);
       return {
         id: circle.id,
         name: circle.name,
@@ -153,11 +136,7 @@ export const circleRouter = router({
     )
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { circle } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
+      const { circle } = await requireCircleMembership(input.circleId, ctx.user.id);
 
       if (input.friendUserId === ctx.user.id) {
         throw new TRPCError({
@@ -174,39 +153,18 @@ export const circleRouter = router({
       }
 
       // Enforce friendship: inviter and invitee must be ACCEPTED friends.
-      const [userAId, userBId] = orderedPair(ctx.user.id, input.friendUserId);
-      const friendship = await ctx.prisma.friendship.findUnique({
-        where: { userAId_userBId: { userAId, userBId } },
-      });
-      if (!friendship || friendship.status !== "ACCEPTED") {
+      if (!(await areFriends(ctx.user.id, input.friendUserId))) {
         throw new TRPCError({
           code: "FORBIDDEN",
           message: "You can only invite accepted friends to a circle",
         });
       }
 
-      // Idempotent: if the user is already a member, succeed.
-      try {
-        await ctx.prisma.circleMember.create({
-          data: {
-            circleId: circle.id,
-            userId: input.friendUserId,
-            role: "MEMBER",
-          },
-        });
-      } catch (err) {
-        // Unique-constraint violation = already a member.
-        if (
-          err &&
-          typeof err === "object" &&
-          "code" in err &&
-          (err as { code: string }).code === "P2002"
-        ) {
-          return { success: true };
-        }
-        throw err;
-      }
-
+      // Idempotent: inviting a member again succeeds.
+      await ctx.db
+        .insert(circleMembers)
+        .values({ circleId: circle.id, userId: input.friendUserId })
+        .onConflictDoNothing();
       return { success: true };
     }),
 
@@ -221,39 +179,19 @@ export const circleRouter = router({
     )
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
-
-      if (me.role !== "OWNER") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Only the circle owner can remove members",
-        });
-      }
-
+      await requireCircleOwner(input.circleId, ctx.user.id, "remove members");
       if (input.userId === ctx.user.id) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Owners cannot kick themselves; use leave or delete",
         });
       }
-
-      const target = await ctx.prisma.circleMember.findUnique({
-        where: {
-          circleId_userId: {
-            circleId: input.circleId,
-            userId: input.userId,
-          },
-        },
-      });
-      if (!target) {
+      const { meta } = await ctx.db
+        .delete(circleMembers)
+        .where(isMember(input.circleId, input.userId));
+      if (meta.changes === 0) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Member not found" });
       }
-
-      await ctx.prisma.circleMember.delete({ where: { id: target.id } });
       return { success: true };
     }),
 
@@ -264,11 +202,7 @@ export const circleRouter = router({
     .input(z.object({ circleId: z.string() }))
     .output(z.object({ success: z.boolean(), deleted: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { circle, me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
+      const { circle, me } = await requireCircleMembership(input.circleId, ctx.user.id);
 
       const isLastMember = circle.members.length === 1;
 
@@ -280,15 +214,12 @@ export const circleRouter = router({
         });
       }
 
-      await ctx.prisma.circleMember.delete({ where: { id: me.id } });
-
       if (isLastMember) {
-        // Cascade deletes schedules, moments, day cards, etc.
-        await ctx.prisma.circle.delete({ where: { id: circle.id } });
-        return { success: true, deleted: true };
+        await ctx.db.delete(circles).where(eq(circles.id, circle.id));
+      } else {
+        await ctx.db.delete(circleMembers).where(eq(circleMembers.id, me.id));
       }
-
-      return { success: true, deleted: false };
+      return { success: true, deleted: isLastMember };
     }),
 
   // Owner-only: delete the circle (cascades members/schedules/moments).
@@ -297,26 +228,12 @@ export const circleRouter = router({
     .input(z.object({ circleId: z.string() }))
     .output(z.object({ success: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
-      const { me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
-
-      if (me.role !== "OWNER") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Only the circle owner can delete the circle",
-        });
-      }
-
-      await ctx.prisma.circle.delete({ where: { id: input.circleId } });
+      await requireCircleOwner(input.circleId, ctx.user.id, "delete the circle");
+      await ctx.db.delete(circles).where(eq(circles.id, input.circleId));
       return { success: true };
     }),
 
-  // Owner-only: replace the schedule list with the new one. The Agenda
-  // scheduler reads this fresh on its daily reschedule pass, so we just
-  // need to update the rows here.
+  // Owner-only: replace the schedule list with the new one.
   setSchedule: protectedProcedure
     .meta({ openapi: { method: "PUT", path: "/circles/{circleId}/schedule" } })
     .input(
@@ -326,42 +243,19 @@ export const circleRouter = router({
       })
     )
     .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      const { me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
-
-      if (me.role !== "OWNER") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Only the circle owner can edit the schedule",
-        });
-      }
-
-      // Replace-all — simplest semantics for a small list.
-      await ctx.prisma.$transaction([
-        ctx.prisma.circleSchedule.deleteMany({
-          where: { circleId: input.circleId },
-        }),
-        ...input.schedules.map((s) =>
-          ctx.prisma.circleSchedule.create({
-            data: {
-              circleId: input.circleId,
-              label: s.label,
-              localTime: s.localTime,
-              daysOfWeek: s.daysOfWeek,
-            },
-          })
+    .mutation(async ({ ctx, input: { circleId, schedules } }) => {
+      await requireCircleOwner(circleId, ctx.user.id, "edit the schedule");
+      await runBatch([
+        ctx.db.delete(circleSchedules).where(eq(circleSchedules.circleId, circleId)),
+        ...insertMany(
+          circleSchedules,
+          schedules.map((schedule) => ({ ...schedule, circleId }))
         ),
       ]);
-
-      const fresh = await ctx.prisma.circleSchedule.findMany({
-        where: { circleId: input.circleId },
-        orderBy: { localTime: "asc" },
+      return ctx.db.query.circleSchedules.findMany({
+        where: eq(circleSchedules.circleId, circleId),
+        orderBy: asc(circleSchedules.localTime),
       });
-      return fresh;
     }),
 
   // Owner: update window/showEmptySlots/timezone/name/emoji.
@@ -372,30 +266,21 @@ export const circleRouter = router({
         circleId: z.string(),
         name: z.string().min(1).max(40).optional(),
         emoji: z.string().max(8).optional(),
-        timezone: z.string().min(1).max(64).optional(),
+        timezone: timezoneSchema.optional(),
         mealMomentWindowMinutes: z.number().int().min(5).max(180).optional(),
         showEmptySlots: z.boolean().optional(),
       })
     )
     .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      const { me } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
-      if (me.role !== "OWNER") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Only the circle owner can update settings",
-        });
-      }
-      const { circleId, ...rest } = input;
-      const updated = await ctx.prisma.circle.update({
-        where: { id: circleId },
-        data: rest,
-      });
-      return updated;
+    .mutation(async ({ ctx, input: { circleId, ...changes } }) => {
+      await requireCircleOwner(circleId, ctx.user.id, "update settings");
+      await ctx.db
+        .update(circles)
+        // The date keeps an update without changes valid SQL.
+        .set({ ...changes, updatedAt: new Date() })
+        .where(eq(circles.id, circleId));
+      const [circle] = await listCircles(ctx.user.id, circleId);
+      return circle;
     }),
 
   // Ad-hoc "I'm eating" call. Creates a MealMoment(kind=ADHOC), pre-creates
@@ -411,23 +296,19 @@ export const circleRouter = router({
     )
     .output(z.any())
     .mutation(async ({ ctx, input }) => {
-      const { circle } = await requireCircleMembership(
-        ctx.prisma,
-        input.circleId,
-        ctx.user.id
-      );
+      const { circle } = await requireCircleMembership(input.circleId, ctx.user.id);
 
       // Cooldown check: any moment this user triggered in this circle in the
       // last hour blocks a new call.
       const cooldownStart = new Date(Date.now() - ADHOC_MOMENT_COOLDOWN_MS);
-      const recentCall = await ctx.prisma.mealMoment.findFirst({
-        where: {
-          circleId: circle.id,
-          kind: "ADHOC",
-          triggeredByUserId: ctx.user.id,
-          firedAt: { gte: cooldownStart },
-        },
-        orderBy: { firedAt: "desc" },
+      const recentCall = await ctx.db.query.mealMoments.findFirst({
+        where: and(
+          eq(mealMoments.circleId, circle.id),
+          eq(mealMoments.kind, "ADHOC"),
+          eq(mealMoments.triggeredByUserId, ctx.user.id),
+          gte(mealMoments.firedAt, cooldownStart)
+        ),
+        orderBy: desc(mealMoments.firedAt),
       });
       if (recentCall) {
         const remainingMs =
@@ -440,15 +321,16 @@ export const circleRouter = router({
         });
       }
 
-      // Inline pipeline (no scheduler needed for ad-hoc).
-      const { fireMealMoment } = await import("../services/circleScheduler");
-      const moment = await fireMealMoment({
+      const momentId = await fireMealMoment({
         circleId: circle.id,
         kind: "ADHOC",
         label: input.label ?? "Eating now",
         triggeredByUserId: ctx.user.id,
       });
-
-      return moment;
+      const moment = await ctx.db.query.mealMoments.findFirst({
+        where: eq(mealMoments.id, momentId),
+        with: withEntries,
+      });
+      return moment && toFeedItem(moment);
     }),
 });

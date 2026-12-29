@@ -1,9 +1,10 @@
+import { inBackground } from "@/lib/background";
 import { getCachedTranslation, cacheTranslation } from "./translation-cache";
 
 const GOOGLE_TRANSLATE_URL = "https://translation.googleapis.com/language/translate/v2";
 
 // Pattern to detect non-ASCII characters (likely non-English)
-const NON_ASCII_PATTERN = /[^\x00-\x7F]/;
+const NON_ASCII_PATTERN = /[\u0080-\uffff]/;
 
 export interface TranslationResult {
   originalText: string;
@@ -93,7 +94,9 @@ export async function translateToEnglish(text: string): Promise<TranslationResul
       };
     }
 
-    const data = await response.json();
+    const data = (await response.json()) as {
+      data?: { translations?: { translatedText: string; detectedSourceLanguage?: string }[] };
+    };
     const translation = data.data?.translations?.[0];
 
     if (!translation) {
@@ -121,10 +124,10 @@ export async function translateToEnglish(text: string): Promise<TranslationResul
       };
     }
 
-    // Cache the translation (fire-and-forget)
-    cacheTranslation(normalizedText, translatedText, detectedLang).catch((err) => {
-      console.error("Failed to cache translation:", err);
-    });
+    inBackground(
+      "Translation caching",
+      cacheTranslation(normalizedText, translatedText, detectedLang)
+    );
 
     return {
       originalText: normalizedText,

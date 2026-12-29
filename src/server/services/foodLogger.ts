@@ -1,234 +1,196 @@
-import { prisma } from "@/lib/prisma";
+import { and, eq, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import { db, insertMany, runBatch } from "@/db";
 import {
-  calculateStreakUpdateWithRestDays,
-  calculateWeeklyStreakUpdate,
-  shouldResetRestDays,
-  MAX_REST_DAYS_PER_MONTH,
-} from "@/lib/gamification/streaks";
+  achievements,
+  dailyLogs,
+  foodEntries,
+  profiles,
+  users,
+  type MEAL_TYPES,
+} from "@/db/schema";
+import { inBackground } from "@/lib/background";
 import {
   getStreakBadgesToUnlock,
   getWeeklyStreakBadgesToUnlock,
 } from "@/lib/gamification/badges";
-import { notifyBadgeUnlocked } from "@/lib/notifications/triggers";
-import type { FoodEntry, MealType, FoodDataSource } from "@prisma/client";
+import {
+  calculateStreakUpdateWithRestDays,
+  calculateWeeklyStreakUpdate,
+  MAX_REST_DAYS_PER_MONTH,
+  shouldResetRestDays,
+} from "@/lib/gamification/streaks";
+import { notifyBadgesUnlocked } from "@/lib/notifications/triggers";
 
-/**
- * Shared helper used by both food.log and mealMoment.submit to create a
- * FoodEntry, atomically update DailyLog totals, refresh streaks, and unlock
- * any earned badges. Returns the created FoodEntry.
- *
- * Keeping this in a single place ensures synchronous meal moment entries
- * count toward streaks the same way as direct logs (the plan's intent —
- * "no new streak type for v1").
- */
-export async function createFoodEntry(args: {
-  userId: string;
-  consumedAtDate: string; // YYYY-MM-DD
-  data: {
-    name: string;
-    barcode?: string;
-    brand?: string | null;
-    imageUrl?: string;
-    calories: number;
-    protein?: number;
-    carbs?: number;
-    fat?: number;
-    fiber?: number;
-    sugar?: number;
-    sodium?: number;
-    servingSize: number;
-    servingUnit: string;
-    mealType?: MealType | null;
-    mood?: string;
-    note?: string;
-    isManualEntry?: boolean;
-    dataSource?: FoodDataSource;
-    fatSecretId?: string;
-    openFoodFactsId?: string;
-    usdaFdcId?: number;
-    mealGroupId?: string;
+export type FoodEntry = typeof foodEntries.$inferSelect;
+export type FoodEntryInput = Omit<
+  typeof foodEntries.$inferInsert,
+  "id" | "userId" | "dailyLogId" | "consumedAt" | "loggedAt"
+>;
+
+interface Nutrition {
+  calories: number;
+  protein?: number | null;
+  carbs?: number | null;
+  fat?: number | null;
+  fiber?: number | null;
+}
+
+const NUTRIENTS = ["calories", "protein", "carbs", "fat", "fiber"] as const;
+type Nutrients = Record<(typeof NUTRIENTS)[number], number>;
+
+/** Midnight UTC of a YYYY-MM-DD date, which is how DailyLog days are keyed. */
+export const dayStart = (date: string) => new Date(`${date}T00:00:00.000Z`);
+const noon = (date: string) => new Date(`${date}T12:00:00.000Z`);
+
+/** What has to be added to a day's totals to replace `before` with `after`. */
+export function nutritionDelta(before: Nutrition | null, after: Nutrition | null): Nutrients {
+  const delta = (key: keyof Nutrients) => (after?.[key] ?? 0) - (before?.[key] ?? 0);
+  return {
+    calories: delta("calories"),
+    protein: delta("protein"),
+    carbs: delta("carbs"),
+    fat: delta("fat"),
+    fiber: delta("fiber"),
   };
-}): Promise<FoodEntry> {
-  const dayStart = new Date(args.consumedAtDate + "T00:00:00.000Z");
-  const consumedAt = new Date(args.consumedAtDate + "T12:00:00.000Z");
-
-  // Resolve / create today's DailyLog using the user's calorieGoal.
-  const profile = await prisma.profile.findUnique({
-    where: { userId: args.userId },
-  });
-  const calorieGoal = profile?.calorieGoal ?? 2000;
-
-  let dailyLog = await prisma.dailyLog.findUnique({
-    where: { userId_date: { userId: args.userId, date: dayStart } },
-  });
-  if (!dailyLog) {
-    dailyLog = await prisma.dailyLog.create({
-      data: { userId: args.userId, date: dayStart, calorieGoal },
-    });
-  }
-
-  // Drop fields that don't belong to FoodEntry (mealGroupId is in FoodEntry,
-  // but we filter to known properties to avoid Prisma rejecting unknowns).
-  const entry = await prisma.foodEntry.create({
-    data: {
-      userId: args.userId,
-      dailyLogId: dailyLog.id,
-      consumedAt,
-      name: args.data.name,
-      barcode: args.data.barcode,
-      brand: args.data.brand ?? undefined,
-      imageUrl: args.data.imageUrl,
-      calories: args.data.calories,
-      protein: args.data.protein,
-      carbs: args.data.carbs,
-      fat: args.data.fat,
-      fiber: args.data.fiber,
-      sugar: args.data.sugar,
-      sodium: args.data.sodium,
-      servingSize: args.data.servingSize,
-      servingUnit: args.data.servingUnit,
-      mealType: args.data.mealType ?? undefined,
-      mood: args.data.mood,
-      note: args.data.note,
-      isManualEntry: args.data.isManualEntry ?? false,
-      dataSource: args.data.dataSource ?? "MANUAL",
-      fatSecretId: args.data.fatSecretId,
-      openFoodFactsId: args.data.openFoodFactsId,
-      usdaFdcId: args.data.usdaFdcId,
-      mealGroupId: args.data.mealGroupId,
-    },
-  });
-
-  const updatedLog = await prisma.dailyLog.update({
-    where: { id: dailyLog.id },
-    data: {
-      totalCalories: { increment: args.data.calories },
-      totalProtein: { increment: args.data.protein ?? 0 },
-      totalCarbs: { increment: args.data.carbs ?? 0 },
-      totalFat: { increment: args.data.fat ?? 0 },
-      totalFiber: { increment: args.data.fiber ?? 0 },
-    },
-  });
-
-  // Streak + weekly + badge updates — mirrors food.log inline behavior so
-  // synchronous meal moment entries count exactly the same.
-  const userData = await prisma.user.findUnique({
-    where: { id: args.userId },
-    select: {
-      currentStreak: true,
-      longestStreak: true,
-      goalStreak: true,
-      longestGoalStreak: true,
-      lastLogDate: true,
-      streakFreezes: true,
-      restDayDates: true,
-      restDaysRemaining: true,
-      lastRestDayReset: true,
-      weeklyStreak: true,
-      longestWeeklyStreak: true,
-      currentWeekDays: true,
-      weekStartDate: true,
-      achievements: { select: { badgeId: true } },
-      name: true,
-    },
-  });
-
-  if (userData) {
-    const needsRestDayReset = shouldResetRestDays(userData.lastRestDayReset);
-
-    const streakResult = calculateStreakUpdateWithRestDays(
-      {
-        currentStreak: userData.currentStreak,
-        longestStreak: userData.longestStreak,
-        goalStreak: userData.goalStreak,
-        longestGoalStreak: userData.longestGoalStreak,
-        lastLogDate: userData.lastLogDate,
-        streakFreezes: userData.streakFreezes,
-        restDayDates: userData.restDayDates,
-        restDaysRemaining: userData.restDaysRemaining,
-        lastRestDayReset: userData.lastRestDayReset,
-      },
-      consumedAt
-    );
-
-    const weeklyResult = calculateWeeklyStreakUpdate(
-      {
-        weeklyStreak: userData.weeklyStreak,
-        longestWeeklyStreak: userData.longestWeeklyStreak,
-        currentWeekDays: userData.currentWeekDays,
-        weekStartDate: userData.weekStartDate,
-      },
-      consumedAt
-    );
-
-    await prisma.user.update({
-      where: { id: args.userId },
-      data: {
-        currentStreak: streakResult.newStreak,
-        longestStreak: streakResult.longestStreak,
-        streakFreezes: streakResult.freezesRemaining,
-        lastLogDate: consumedAt,
-        weeklyStreak: weeklyResult.weeklyStreak,
-        longestWeeklyStreak: weeklyResult.longestWeeklyStreak,
-        currentWeekDays: weeklyResult.currentWeekDays,
-        weekStartDate: weeklyResult.weekStartDate,
-        ...(needsRestDayReset && {
-          restDaysRemaining: MAX_REST_DAYS_PER_MONTH,
-          lastRestDayReset: new Date(),
-        }),
-      },
-    });
-
-    const unlockedBadgeIds = userData.achievements.map((a) => a.badgeId);
-    const newDailyBadges = getStreakBadgesToUnlock(
-      streakResult.newStreak,
-      unlockedBadgeIds
-    );
-    const newWeeklyBadges = getWeeklyStreakBadgesToUnlock(
-      weeklyResult.weeklyStreak,
-      unlockedBadgeIds
-    );
-    const newBadges = [...newDailyBadges, ...newWeeklyBadges];
-
-    for (const badgeId of newBadges) {
-      try {
-        await prisma.achievement.create({
-          data: { userId: args.userId, badgeId },
-        });
-      } catch {
-        // Ignore duplicate-key errors.
-      }
-    }
-
-    if (newBadges.length > 0) {
-      const { BADGES } = await import("@/lib/gamification/badges");
-      const badgeNames = newBadges
-        .map((id) => BADGES[id]?.name)
-        .filter(Boolean) as string[];
-      notifyBadgeUnlocked(args.userId, badgeNames).catch(() => {});
-    }
-  }
-
-  // goalMet recompute, identical to food.log.
-  const goalProgress = updatedLog.totalCalories / updatedLog.calorieGoal;
-  if (!updatedLog.goalMet && goalProgress >= 0.9 && goalProgress <= 1.0) {
-    await prisma.dailyLog.update({
-      where: { id: dailyLog.id },
-      data: { goalMet: true },
-    });
-  }
-
-  return entry;
 }
 
 /**
- * Map a meal moment label like "Breakfast"/"Lunch"/"Dinner" to a MealType.
- * Custom labels fall back to SNACK.
+ * Statement that adds nutrition to a day's totals and re-checks whether the day is
+ * on goal (90-100%). With `keepGoalMet`, a day that was on goal stays on goal.
  */
-export function inferMealTypeFromLabel(label: string): MealType {
+export function addToDailyLog(
+  dailyLogId: string,
+  delta: Nutrients,
+  { keepGoalMet = false } = {}
+) {
+  const calories = sql`${dailyLogs.totalCalories} + ${delta.calories}`;
+  const onGoal = sql`(${calories} BETWEEN 0.9 * ${dailyLogs.calorieGoal} AND ${dailyLogs.calorieGoal})`;
+  return db
+    .update(dailyLogs)
+    .set({
+      totalCalories: calories,
+      totalProtein: sql`${dailyLogs.totalProtein} + ${delta.protein}`,
+      totalCarbs: sql`${dailyLogs.totalCarbs} + ${delta.carbs}`,
+      totalFat: sql`${dailyLogs.totalFat} + ${delta.fat}`,
+      totalFiber: sql`${dailyLogs.totalFiber} + ${delta.fiber}`,
+      goalMet: keepGoalMet ? sql`${dailyLogs.goalMet} OR ${onGoal}` : onGoal,
+    })
+    .where(eq(dailyLogs.id, dailyLogId));
+}
+
+interface LogFoodArgs {
+  userId: string;
+  /** YYYY-MM-DD */
+  date: string;
+  entries: FoodEntryInput[];
+}
+
+/** Statements that create the user's log for a day if needed, and read its ID. */
+function openDailyLog({ userId, date }: LogFoodArgs) {
+  const day = dayStart(date);
+  return [
+    db
+      .insert(dailyLogs)
+      .values({
+        userId,
+        date: day,
+        calorieGoal: sql`coalesce((select ${profiles.calorieGoal} from ${profiles} where ${profiles.userId} = ${userId}), 2000)`,
+      })
+      .onConflictDoNothing(),
+    db
+      .select({ id: dailyLogs.id })
+      .from(dailyLogs)
+      .where(and(eq(dailyLogs.userId, userId), eq(dailyLogs.date, day))),
+  ] as const;
+}
+
+function sumNutrition(entries: FoodEntryInput[]): Nutrients {
+  const total = nutritionDelta(null, null);
+  for (const entry of entries) {
+    for (const key of NUTRIENTS) total[key] += entry[key] ?? 0;
+  }
+  return total;
+}
+
+async function insertEntries(
+  { userId, date, entries }: LogFoodArgs,
+  dailyLogId: string,
+  also: BatchItem<"sqlite">[]
+): Promise<FoodEntry[]> {
+  const inserts = insertMany(
+    foodEntries,
+    entries.map((entry) => ({ ...entry, userId, dailyLogId, consumedAt: noon(date) }))
+  );
+  const results = await runBatch([...inserts, ...also]);
+  return results.slice(0, inserts.length).flat() as FoodEntry[];
+}
+
+/** Adds entries to a day without touching streaks. */
+export async function addFoodEntries(args: LogFoodArgs): Promise<FoodEntry[]> {
+  const [, [log]] = await db.batch(openDailyLog(args));
+  return insertEntries(args, log.id, [addToDailyLog(log.id, sumNutrition(args.entries))]);
+}
+
+/** Adds entries to a day, updates streaks once and unlocks the badges they earn. */
+export async function logFoodEntries(args: LogFoodArgs): Promise<FoodEntry[]> {
+  const { userId } = args;
+  const [, [log], user] = await db.batch([
+    ...openDailyLog(args),
+    db.query.users.findFirst({
+      where: eq(users.id, userId),
+      with: { achievements: { columns: { badgeId: true } } },
+    }),
+  ]);
+  if (!user) throw new Error(`User ${userId} not found`);
+
+  const consumedAt = noon(args.date);
+  const streak = calculateStreakUpdateWithRestDays(user, consumedAt);
+  const weekly = calculateWeeklyStreakUpdate(user, consumedAt);
+  const unlocked = user.achievements.map((achievement) => achievement.badgeId);
+  const newBadges = [
+    ...getStreakBadgesToUnlock(streak.newStreak, unlocked),
+    ...getWeeklyStreakBadgesToUnlock(weekly.weeklyStreak, unlocked),
+  ];
+
+  const created = await insertEntries(args, log.id, [
+    addToDailyLog(log.id, sumNutrition(args.entries), { keepGoalMet: true }),
+    db
+      .update(users)
+      .set({
+        currentStreak: streak.newStreak,
+        longestStreak: streak.longestStreak,
+        streakFreezes: streak.freezesRemaining,
+        lastLogDate: consumedAt,
+        weeklyStreak: weekly.weeklyStreak,
+        longestWeeklyStreak: weekly.longestWeeklyStreak,
+        currentWeekDays: weekly.currentWeekDays,
+        weekStartDate: weekly.weekStartDate,
+        ...(shouldResetRestDays(user.lastRestDayReset) && {
+          restDaysRemaining: MAX_REST_DAYS_PER_MONTH,
+          lastRestDayReset: new Date(),
+        }),
+      })
+      .where(eq(users.id, userId)),
+    ...unlockBadges(userId, newBadges),
+  ]);
+
+  if (newBadges.length > 0) {
+    inBackground("Badge notification", notifyBadgesUnlocked(userId, newBadges));
+  }
+  return created;
+}
+
+export function unlockBadges(userId: string, badgeIds: string[]): BatchItem<"sqlite">[] {
+  return badgeIds.map((badgeId) =>
+    db.insert(achievements).values({ userId, badgeId }).onConflictDoNothing()
+  );
+}
+
+/** Maps a meal moment label to a meal type. Custom labels count as a snack. */
+export function inferMealTypeFromLabel(label: string): (typeof MEAL_TYPES)[number] {
   const normalized = label.trim().toUpperCase();
-  if (normalized === "BREAKFAST") return "BREAKFAST";
-  if (normalized === "LUNCH") return "LUNCH";
-  if (normalized === "DINNER") return "DINNER";
-  return "SNACK";
+  return normalized === "BREAKFAST" || normalized === "LUNCH" || normalized === "DINNER"
+    ? normalized
+    : "SNACK";
 }

@@ -1,0 +1,27 @@
+name: Backend
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      WRANGLER_SEND_METRICS: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Check that docs/openapi.json is up to date
+        run: npm run openapi:emit && git diff --exit-code docs/openapi.json
+      - name: Check that the migrations match the schema
+        run: npm run db:generate && test -z "$(git status --porcelain migrations)"

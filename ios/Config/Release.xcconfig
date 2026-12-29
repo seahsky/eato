@@ -1,6 +1,6 @@
 // Release configuration — production backend + production Clerk key.
 
-API_BASE_URL = https:/$()/eato.app/api/rest
+API_BASE_URL = https:/$()/eato.seahsky97.workers.dev/api/rest
 CLERK_PUBLISHABLE_KEY = pk_live_REPLACE_ME
 
 // Shared client API key. Real value belongs in Local.xcconfig (gitignored).

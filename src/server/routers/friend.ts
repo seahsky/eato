@@ -1,16 +1,14 @@
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { foodEntries, friendCodes, friendships, users } from "@/db/schema";
 import { router, protectedProcedure } from "../trpc";
 import { TRPCError } from "@trpc/server";
 import { nanoid } from "nanoid";
+import { afterCursor, cursorSchema, toPage } from "../pagination";
+import { isPair, orderedPair } from "../services/friendships";
 
 // Friend code lifetime (24h, matches the old partner code semantics).
 const FRIEND_CODE_TTL_MS = 24 * 60 * 60 * 1000;
-
-// Order a pair of user IDs deterministically so we can hold a single
-// Friendship row per pair via @@unique([userAId, userBId]).
-function orderedPair(a: string, b: string): [string, string] {
-  return a < b ? [a, b] : [b, a];
-}
 
 const friendCodeOutputSchema = z.object({
   code: z.string(),
@@ -63,21 +61,13 @@ export const friendRouter = router({
     .mutation(async ({ ctx }) => {
       const code = nanoid(6).toUpperCase();
       const expiresAt = new Date(Date.now() + FRIEND_CODE_TTL_MS);
-
-      // Replace any existing code so each user has at most one active code.
-      await ctx.prisma.$transaction([
-        ctx.prisma.friendCode.deleteMany({
-          where: { userId: ctx.user.id },
-        }),
-        ctx.prisma.friendCode.create({
-          data: {
-            userId: ctx.user.id,
-            code,
-            expiresAt,
-          },
-        }),
-      ]);
-
+      await ctx.db
+        .insert(friendCodes)
+        .values({ userId: ctx.user.id, code, expiresAt })
+        .onConflictDoUpdate({
+          target: friendCodes.userId,
+          set: { code, expiresAt, createdAt: new Date() },
+        });
       return { code, expiresAt };
     }),
 
@@ -87,48 +77,33 @@ export const friendRouter = router({
     .input(z.object({ code: z.string().length(6) }))
     .output(acceptFriendCodeOutputSchema)
     .mutation(async ({ ctx, input }) => {
-      const friendCode = await ctx.prisma.friendCode.findUnique({
-        where: { code: input.code.toUpperCase() },
-        include: { user: { select: { id: true, name: true } } },
-      });
+      const [match] = await ctx.db
+        .select({ code: friendCodes, friendName: users.name })
+        .from(friendCodes)
+        .innerJoin(users, eq(users.id, friendCodes.userId))
+        .where(eq(friendCodes.code, input.code.toUpperCase()));
 
-      if (!friendCode || friendCode.expiresAt < new Date()) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Invalid or expired code",
-        });
+      if (!match || match.code.expiresAt < new Date()) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Invalid or expired code" });
+      }
+      if (match.code.userId === ctx.user.id) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Cannot friend yourself" });
       }
 
-      if (friendCode.userId === ctx.user.id) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Cannot friend yourself",
-        });
-      }
+      const accepted = { status: "ACCEPTED", acceptedAt: new Date() } as const;
+      await ctx.db.batch([
+        ctx.db
+          .insert(friendships)
+          .values({ ...orderedPair(ctx.user.id, match.code.userId), ...accepted })
+          .onConflictDoUpdate({
+            target: [friendships.userAId, friendships.userBId],
+            set: accepted,
+          }),
+        // Burn the code so it can't be re-used.
+        ctx.db.delete(friendCodes).where(eq(friendCodes.code, match.code.code)),
+      ]);
 
-      const [userAId, userBId] = orderedPair(ctx.user.id, friendCode.userId);
-
-      // Idempotent — if the friendship already exists, just succeed.
-      await ctx.prisma.friendship.upsert({
-        where: { userAId_userBId: { userAId, userBId } },
-        update: {
-          status: "ACCEPTED",
-          acceptedAt: new Date(),
-        },
-        create: {
-          userAId,
-          userBId,
-          status: "ACCEPTED",
-          acceptedAt: new Date(),
-        },
-      });
-
-      // Burn the code so it can't be re-used.
-      await ctx.prisma.friendCode.deleteMany({
-        where: { code: friendCode.code },
-      });
-
-      return { success: true, friendName: friendCode.user.name };
+      return { success: true, friendName: match.friendName };
     }),
 
   // Remove a friend (deletes the Friendship row regardless of status).
@@ -137,19 +112,12 @@ export const friendRouter = router({
     .input(z.object({ friendId: z.string() }))
     .output(removeFriendOutputSchema)
     .mutation(async ({ ctx, input }) => {
-      const [userAId, userBId] = orderedPair(ctx.user.id, input.friendId);
-
-      const result = await ctx.prisma.friendship.deleteMany({
-        where: { userAId, userBId },
-      });
-
-      if (result.count === 0) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Friendship not found",
-        });
+      const { meta } = await ctx.db
+        .delete(friendships)
+        .where(isPair(ctx.user.id, input.friendId));
+      if (meta.changes === 0) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Friendship not found" });
       }
-
       return { success: true };
     }),
 
@@ -159,85 +127,80 @@ export const friendRouter = router({
     .input(z.void())
     .output(friendListOutputSchema)
     .query(async ({ ctx }) => {
-      const friendships = await ctx.prisma.friendship.findMany({
-        where: {
-          status: "ACCEPTED",
-          OR: [{ userAId: ctx.user.id }, { userBId: ctx.user.id }],
-        },
-        include: {
-          userA: { select: { id: true, name: true, email: true } },
-          userB: { select: { id: true, name: true, email: true } },
-        },
-        orderBy: { acceptedAt: "desc" },
-      });
+      const me = ctx.user.id;
+      const rows = await ctx.db
+        .select({
+          id: users.id,
+          name: users.name,
+          email: users.email,
+          acceptedAt: friendships.acceptedAt,
+          createdAt: friendships.createdAt,
+        })
+        .from(friendships)
+        .innerJoin(
+          users,
+          or(
+            and(eq(friendships.userAId, me), eq(users.id, friendships.userBId)),
+            and(eq(friendships.userBId, me), eq(users.id, friendships.userAId))
+          )
+        )
+        .where(eq(friendships.status, "ACCEPTED"))
+        .orderBy(desc(friendships.acceptedAt));
 
-      return friendships.map((f) => {
-        const friend = f.userAId === ctx.user.id ? f.userB : f.userA;
-        return {
-          id: friend.id,
-          name: friend.name,
-          email: friend.email,
-          friendedAt: f.acceptedAt ?? f.createdAt,
-        };
-      });
+      return rows.map(({ acceptedAt, createdAt, ...friend }) => ({
+        ...friend,
+        friendedAt: acceptedAt ?? createdAt,
+      }));
     }),
 
   // Paginated feed of recent meals from accepted friends.
-  // Cursor is the FoodEntry id; we order by consumedAt desc.
   friendFeed: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/friends/feed" } })
     .input(
       z.object({
-        cursor: z.string().nullish(),
+        cursor: cursorSchema.nullish(),
         limit: z.number().min(1).max(50).default(20),
       })
     )
     .output(friendFeedOutputSchema)
     .query(async ({ ctx, input }) => {
-      // Resolve friend IDs from accepted friendships.
-      const friendships = await ctx.prisma.friendship.findMany({
-        where: {
-          status: "ACCEPTED",
-          OR: [{ userAId: ctx.user.id }, { userBId: ctx.user.id }],
-        },
-        select: { userAId: true, userBId: true },
-      });
+      const me = ctx.user.id;
+      const friendIds = ctx.db
+        .select({
+          id: sql<string>`case when ${friendships.userAId} = ${me} then ${friendships.userBId} else ${friendships.userAId} end`,
+        })
+        .from(friendships)
+        .where(
+          and(
+            eq(friendships.status, "ACCEPTED"),
+            or(eq(friendships.userAId, me), eq(friendships.userBId, me))
+          )
+        );
 
-      const friendIds = friendships.map((f) =>
-        f.userAId === ctx.user.id ? f.userBId : f.userAId
-      );
+      const entries = await ctx.db
+        .select({
+          id: foodEntries.id,
+          userId: foodEntries.userId,
+          userName: users.name,
+          name: foodEntries.name,
+          imageUrl: foodEntries.imageUrl,
+          calories: foodEntries.calories,
+          mealType: foodEntries.mealType,
+          mood: foodEntries.mood,
+          note: foodEntries.note,
+          consumedAt: foodEntries.consumedAt,
+        })
+        .from(foodEntries)
+        .innerJoin(users, eq(users.id, foodEntries.userId))
+        .where(
+          and(
+            inArray(foodEntries.userId, friendIds),
+            afterCursor(input.cursor, foodEntries.consumedAt, foodEntries.id)
+          )
+        )
+        .orderBy(desc(foodEntries.consumedAt), desc(foodEntries.id))
+        .limit(input.limit + 1);
 
-      if (friendIds.length === 0) {
-        return { items: [], nextCursor: null };
-      }
-
-      const entries = await ctx.prisma.foodEntry.findMany({
-        where: { userId: { in: friendIds } },
-        include: { user: { select: { id: true, name: true } } },
-        orderBy: { consumedAt: "desc" },
-        take: input.limit + 1,
-        ...(input.cursor
-          ? { cursor: { id: input.cursor }, skip: 1 }
-          : {}),
-      });
-
-      const hasMore = entries.length > input.limit;
-      const sliced = hasMore ? entries.slice(0, input.limit) : entries;
-
-      return {
-        items: sliced.map((e) => ({
-          id: e.id,
-          userId: e.userId,
-          userName: e.user.name,
-          name: e.name,
-          imageUrl: e.imageUrl,
-          calories: e.calories,
-          mealType: e.mealType,
-          mood: e.mood,
-          note: e.note,
-          consumedAt: e.consumedAt,
-        })),
-        nextCursor: hasMore ? sliced[sliced.length - 1].id : null,
-      };
+      return toPage(entries, input.limit, (entry) => entry.consumedAt);
     }),
 });

@@ -9,7 +9,7 @@ Lives in the eato-web monorepo so the committed OpenAPI spec at
 - Xcode 16 or later
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) — `brew install xcodegen`
 - Apple Developer account (for Sign in with Apple, APNs, device builds)
-- A running Eato backend on `http://localhost:3000` (or override `API_BASE_URL` — see below)
+- A running Eato backend on `http://localhost:8787` (or override `API_BASE_URL` — see below)
 
 ## One-time setup
 
@@ -37,11 +37,11 @@ open Eato.xcodeproj
 ```bash
 # in repo root
 npm run openapi:emit   # regenerate docs/openapi.json
-npm run dev            # Next.js on :3000
+npm run dev            # Worker on :8787
 ```
 
 For physical-device testing, set `API_BASE_URL` in `Config/Local.xcconfig` to
-your LAN IP (e.g. `http:/$()/192.168.1.42:3000/api/rest`) and add
+your LAN IP (e.g. `http:/$()/192.168.1.42:8787/api/rest`) and add
 `NSAppTransportSecurity` exceptions if you must use HTTP.
 
 ## Regenerating API types
