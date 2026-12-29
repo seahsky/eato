@@ -64,8 +64,7 @@ Top-level plan: 7-phase redesign to retro.app-style chronological diary, drop Pe
    `APN_KEY_ID` / `APN_TEAM_ID` / `APN_BUNDLE_ID` / `APN_PRIVATE_KEY` on
    the backend (see `docs/apn-setup.md`). Install
    `npm i --save-optional @parse/node-apn` once configured. Until these
-   are set, the dispatcher no-ops silently so web-only pushes keep
-   working.
+   are set, the dispatcher no-ops silently and no pushes are sent.
 
 4. **Associated Domains for Universal Links** — host
    `.well-known/apple-app-site-association` on `eato.app` pointing at

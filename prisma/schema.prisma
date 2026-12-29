@@ -363,29 +363,22 @@ model TranslationCache {
   @@index([expiresAt])
 }
 
-// Push notification subscription per device (Web Push)
+// Push notification subscription per device (APNs)
 model PushSubscription {
   id     String @id @default(auto()) @map("_id") @db.ObjectId
   userId String @db.ObjectId
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  // Platform dispatch — "web" (VAPID) or "ios" (APNs). Defaults to "web"
-  // so existing rows continue working without a backfill.
-  platform String @default("web")
+  // Always "ios" for new rows. Kept so queries can skip "web" rows that the
+  // retired web client may have left in the collection.
+  platform String
 
-  // Web Push fields (used when platform == "web")
-  endpoint String? @unique
-  p256dh   String?
-  auth     String?
-
-  // APNs fields (used when platform == "ios"). The device token is what
-  // the app receives from UIApplication.didRegisterForRemoteNotifications.
+  // The token the app receives from
+  // UIApplication.didRegisterForRemoteNotifications.
   apnToken   String?
   appVersion String?
 
-  // Common fields
   deviceId  String?
-  userAgent String?
   createdAt DateTime @default(now())
 
   @@index([userId])

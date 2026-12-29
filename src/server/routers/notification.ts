@@ -7,8 +7,7 @@ import { sendNudgeNotification } from "@/lib/notifications/triggers";
 const NUDGE_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 
 export const notificationRouter = router({
-  // Register an iOS device's APNs token. Matches /notifications/subscribe
-  // for web but uses the apnToken + deviceId pair as the identity.
+  // Register an iOS device's APNs token, identified by the stable deviceId.
   registerIosDevice: protectedProcedure
     .meta({ openapi: { method: "POST", path: "/notifications/device/ios" } })
     .input(
@@ -70,70 +69,6 @@ export const notificationRouter = router({
           deviceId: input.deviceId,
         },
       });
-      return { success: true };
-    }),
-
-  // Subscribe to web push notifications
-  subscribe: protectedProcedure
-    .meta({ openapi: { method: "POST", path: "/notifications/subscribe" } })
-    .input(
-      z.object({
-        endpoint: z.string().url(),
-        p256dh: z.string(),
-        auth: z.string(),
-        userAgent: z.string().optional(),
-      })
-    )
-    .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      // Upsert subscription (update if endpoint exists for this user, create if new)
-      // Include userId in update to prevent cross-user endpoint hijacking
-      const subscription = await ctx.prisma.pushSubscription.upsert({
-        where: { endpoint: input.endpoint },
-        update: {
-          userId: ctx.user.id,
-          p256dh: input.p256dh,
-          auth: input.auth,
-          userAgent: input.userAgent,
-        },
-        create: {
-          userId: ctx.user.id,
-          endpoint: input.endpoint,
-          p256dh: input.p256dh,
-          auth: input.auth,
-          userAgent: input.userAgent,
-        },
-      });
-
-      // Create default notification settings if they don't exist
-      await ctx.prisma.notificationSettings.upsert({
-        where: { userId: ctx.user.id },
-        update: {},
-        create: {
-          userId: ctx.user.id,
-        },
-      });
-
-      return { success: true, id: subscription.id };
-    }),
-
-  // Unsubscribe from web push notifications
-  unsubscribe: protectedProcedure
-    .meta({ openapi: { method: "POST", path: "/notifications/unsubscribe" } })
-    .input(
-      z.object({
-        endpoint: z.string().url(),
-      })
-    )
-    .output(z.any())
-    .mutation(async ({ ctx, input }) => {
-      await ctx.prisma.pushSubscription.deleteMany({
-        where: {
-          userId: ctx.user.id,
-          endpoint: input.endpoint,
-        },
-      });
-
       return { success: true };
     }),
 
@@ -226,18 +161,18 @@ export const notificationRouter = router({
       return settings;
     }),
 
-  // Get user's registered devices/subscriptions
+  // Get user's registered iOS devices
   getSubscriptions: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/notifications/subscriptions" } })
     .input(z.void())
     .output(z.any())
     .query(async ({ ctx }) => {
     const subscriptions = await ctx.prisma.pushSubscription.findMany({
-      where: { userId: ctx.user.id },
+      where: { userId: ctx.user.id, platform: "ios" },
       select: {
         id: true,
         deviceId: true,
-        userAgent: true,
+        appVersion: true,
         createdAt: true,
       },
       orderBy: { createdAt: "desc" },
@@ -362,14 +297,14 @@ export const notificationRouter = router({
       };
     }),
 
-  // Check if user has any push subscriptions
+  // Check if user has any registered iOS device
   hasSubscription: protectedProcedure
     .meta({ openapi: { method: "GET", path: "/notifications/has-subscription" } })
     .input(z.void())
     .output(z.boolean())
     .query(async ({ ctx }) => {
     const count = await ctx.prisma.pushSubscription.count({
-      where: { userId: ctx.user.id },
+      where: { userId: ctx.user.id, platform: "ios" },
     });
     return count > 0;
   }),

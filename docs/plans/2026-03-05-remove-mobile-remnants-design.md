@@ -1,7 +1,7 @@
 # Remove Mobile-Native Remnants (Flutter, Vue, Ionic, Expo)
 
 **Date**: 2026-03-05
-**Status**: Approved
+**Status**: Superseded. The web client and Web Push are retired; the app in `ios/` is the only client.
 
 ## Context
 

@@ -1,10 +1,10 @@
 # APNs setup
 
 The iOS client (Phase 8) sends its device token to `POST /notifications/device/ios`.
-Routine notification triggers fan out to both Web Push (VAPID) and APNs via
-the dispatcher in `src/lib/notifications/sender.ts`. APNs stays *disabled*
-until all four env vars below are set, so local dev and web-only
-deployments keep working without any changes.
+Notification triggers send through the dispatcher in
+`src/lib/notifications/sender.ts`. APNs is the only push channel, and it stays
+*disabled* until `@parse/node-apn` is installed and all four env vars below are
+set. Local dev works without them.
 
 ## Environment variables
 
@@ -34,11 +34,10 @@ dispatch attempt and return a no-op result.
 
 ## How dispatch works
 
-1. A trigger like `notifyPartnerFoodLogged(...)` calls `sendNotificationToUser`.
-2. The dispatcher runs Web Push and APNs in parallel (`Promise.all`).
-3. Each side queries `PushSubscription` rows filtered by
-   `platform == "web"` / `platform == "ios"`.
-4. APNs failures that Apple flags as permanently dead (`410 Gone`,
+1. A trigger like `sendNudgeNotification(...)` calls `sendNotificationToUser`.
+2. The dispatcher queries `PushSubscription` rows with `platform == "ios"` and
+   sends to each token.
+3. APNs failures that Apple flags as permanently dead (`410 Gone`,
    `BadDeviceToken`, `Unregistered`) cascade-delete the row so the user's
    other devices still receive updates.
 

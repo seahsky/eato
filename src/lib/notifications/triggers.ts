@@ -18,7 +18,6 @@ export async function sendNudgeNotification(
     title: `Nudge from ${fromUserName}`,
     body: message || "Don't forget to log your meals today!",
     tag: "nudge",
-    url: "/dashboard",
   });
 
   return result.sent > 0;
@@ -39,7 +38,6 @@ export async function notifyBadgeUnlocked(
     title: `🏆 New Badge${count > 1 ? "s" : ""} Unlocked!`,
     body: badgeNames.join(", "),
     tag: "badge-unlocked",
-    url: "/profile?tab=badges",
     data: { type: "badge_unlocked", badges: badgeNames },
   });
 }

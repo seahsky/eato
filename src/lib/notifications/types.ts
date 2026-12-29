@@ -17,20 +17,9 @@ export type NotificationType =
 export interface NotificationPayload {
   title: string;
   body: string;
-  icon?: string;
-  badge?: string;
   tag?: string;
   url?: string;
   data?: Record<string, unknown>;
-}
-
-// Web Push specific (VAPID)
-export interface WebPushSubscription {
-  endpoint: string;
-  keys: {
-    p256dh: string;
-    auth: string;
-  };
 }
 
 // Unified result type for notification sending
@@ -46,6 +35,3 @@ export interface SendNotificationOptions {
   payload: NotificationPayload;
   type: NotificationType;
 }
-
-// Legacy alias for backward compatibility
-export type PushSubscriptionJSON = WebPushSubscription;
