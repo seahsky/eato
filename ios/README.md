@@ -20,6 +20,7 @@ cd ios
 cat > Config/Local.xcconfig <<'EOF'
 DEVELOPMENT_TEAM = XXXXXXXXXX
 CLERK_PUBLISHABLE_KEY = pk_test_YOUR_REAL_KEY
+API_KEY = SAME_VALUE_AS_MOBILE_API_KEY_ON_THE_BACKEND
 EOF
 
 # 2. Generate the Xcode project from project.yml.
